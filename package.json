@@ -1,0 +1,53 @@
+{
+  "name": "android-agentic-browser-extension",
+  "version": "1.0.3",
+  "description": "A2BE (Android Agentic Browser Extension): an on-page agentic AI assistant userscript for Android browsers. Draw a region, ask a question, and get answers from a local OpenCode agent with DOM text + visual snapshot context.",
+  "main": "index.js",
+  "scripts": {
+    "build": "node build.mjs",
+    "clean": "rm -rf dist/*.user.js",
+    "check": "node --check build.mjs"
+  },
+  "keywords": [
+    "android",
+    "browser-extension",
+    "userscript",
+    "tampermonkey",
+    "violentmonkey",
+    "ai-assistant",
+    "agentic",
+    "opencode",
+    "llm",
+    "on-device",
+    "termux",
+    "firefox-android",
+    "screen-assist",
+    "web-automation",
+    "ai-agent"
+  ],
+  "author": "A2BE Contributors",
+  "license": "ISC",
+  "devEngines": {
+    "packageManager": {
+      "name": "pnpm",
+      "version": "12.31.0",
+      "onFail": "download"
+    }
+  },
+  "packageManager": "pnpm@12.31.0",
+  "type": "module",
+  "dependencies": {
+    "html2canvas-pro": "^2.7.0"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/saimon-9898/android-agentic-browser-extension.git"
+  },
+  "bugs": {
+    "url": "https://github.com/saimon-9898/android-agentic-browser-extension/issues"
+  },
+  "homepage": "https://github.com/saimon-9898/android-agentic-browser-extension#readme"
+}
