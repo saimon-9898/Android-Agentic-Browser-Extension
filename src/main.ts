@@ -666,6 +666,81 @@ function resolveLiveRef(ref: LiveRef | undefined): Element {
   return found;
 }
 
+/** Detect bot-verification interstitials (Cloudflare Challenge/Turnstile etc).
+ *  The extension NEVER tries to solve or bypass these: live commands pause
+ *  (except screen/screenshot) until the user passes verification themselves. */
+function detectChallenge(): { detected: boolean; kind: string } {
+  try {
+    const sel = 'iframe[src*="challenges.cloudflare.com"], iframe[src*="turnstile"], .cf-turnstile, #challenge-form, input[name="cf-turnstile-response"]';
+    if (document.querySelector(sel)) return { detected: true, kind: "cloudflare-turnstile/challenge" };
+    if (/just a moment/i.test(document.title)) return { detected: true, kind: "cloudflare-challenge page" };
+    const head = (document.body?.textContent || "").slice(0, 3000).toLowerCase();
+    if (head.includes("verify you are human") && head.includes("cloudflare")) return { detected: true, kind: "cloudflare verification page" };
+    if (head.includes("checking your browser before you access")) return { detected: true, kind: "browser-check page" };
+  } catch { /* ignore */ }
+  return { detected: false, kind: "" };
+}
+
+/** Human-paced interaction helpers: smooth scrolling, jittered pointer
+ *  approach, per-character typing with variable cadence. Still synthetic
+ *  (isTrusted=false) — pacing avoids jarring instant jumps; it is not a
+ *  bot-detection bypass, and verification pages pause for the user above. */
+function randDelay(min: number, max: number): Promise<void> {
+  return sleep(Math.round(min + Math.random() * (max - min)));
+}
+
+async function humanClick(el: Element): Promise<void> {
+  el.scrollIntoView({ behavior: "smooth", block: "center" });
+  await randDelay(150, 350);
+  const r = el.getBoundingClientRect();
+  const jx = r.left + r.width * (0.35 + Math.random() * 0.3);
+  const jy = r.top + r.height * (0.35 + Math.random() * 0.3);
+  const target = (el as HTMLElement).focus ? el : el;
+  for (const t of [0.4, 0.7, 1]) {
+    const ev = new PointerEvent("pointermove", { bubbles: true, clientX: r.left + (jx - r.left) * t, clientY: r.top + (jy - r.top) * t, pointerId: 1 });
+    target.dispatchEvent(ev);
+    await randDelay(30, 80);
+  }
+  (target as HTMLElement).focus?.();
+  target.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, clientX: jx, clientY: jy, pointerId: 1 }));
+  await randDelay(60, 140);
+  target.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, clientX: jx, clientY: jy, pointerId: 1 }));
+  (target as HTMLElement).click();
+  await randDelay(120, 300);
+}
+
+async function humanType(el: Element, text: string, replace: boolean): Promise<void> {
+  const tag = el.tagName;
+  (el as HTMLElement).focus();
+  if (replace) {
+    const ed = document.execCommand("selectAll", false, undefined);
+    if (ed) document.execCommand("delete", false, undefined);
+  }
+  let typed = "";
+  for (const ch of text) {
+    const keyInit = { key: ch, bubbles: true, cancelable: true };
+    el.dispatchEvent(new KeyboardEvent("keydown", keyInit));
+    let ok = false;
+    try { ok = document.execCommand("insertText", false, ch); } catch { ok = false; }
+    if (!ok) {
+      if (el.getAttribute("contenteditable") === "true") el.textContent = (el.textContent || "") + ch;
+      else {
+        const input = el as HTMLInputElement;
+        const setter = Object.getOwnPropertyDescriptor(tag === "TEXTAREA" ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype, "value")?.set;
+        typed += ch;
+        const base = replace ? "" : String((input.value || "").slice(0, (input.value || "").length - (typed.length - ch.length)));
+        if (setter) setter.call(input, base + typed); else input.value = base + typed;
+      }
+    }
+    el.dispatchEvent(new KeyboardEvent("keypress", keyInit));
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new KeyboardEvent("keyup", keyInit));
+    await randDelay(25, 95);
+    if (Math.random() < 0.06) await randDelay(150, 350); // occasional human pause
+  }
+  el.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
 function liveScreenSummary(): any {
   const vp = visibleRect();
   // Bounded viewport extraction (node/char budgets inside) instead of a
@@ -673,6 +748,7 @@ function liveScreenSummary(): any {
   const text = extractTextInRect({ x: vp.l, y: vp.t, w: vp.w, h: vp.h }).slice(0, 8000);
   return {
     url: location.href, title: document.title,
+    challenge: detectChallenge(),
     viewport: { w: Math.round(vp.w), h: Math.round(vp.h), scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY) },
     text, elements: describeInteractive(collectInteractive()),
   };
@@ -706,6 +782,14 @@ function setElementValue(el: Element, value: string): void {
 
 async function executeLiveCommand(cmd: any): Promise<any> {
   const action = String(cmd?.action || "");
+  // Human-verification pages pause automation (except observing the screen):
+  // the user passes the challenge in the tab, then the agent retries.
+  if (action !== "screen" && action !== "screenshot") {
+    const ch = detectChallenge();
+    if (ch.detected) {
+      throw new Error("PAUSED_FOR_HUMAN_VERIFICATION: " + ch.kind + " detected on this page. Complete it manually in the tab, then retry the command.");
+    }
+  }
   switch (action) {
     case "screen":
       return liveScreenSummary();
@@ -716,18 +800,30 @@ async function executeLiveCommand(cmd: any): Promise<any> {
     }
     case "click": {
       const el = resolveLiveRef(cmd.ref);
-      el.scrollIntoView({ block: "center" });
-      await sleep(30);
-      (el as HTMLElement).focus?.();
-      (el as HTMLElement).click();
-      await sleep(40);
+      if (cmd.fast) {
+        el.scrollIntoView({ block: "center" });
+        (el as HTMLElement).focus?.();
+        (el as HTMLElement).click();
+      } else {
+        await humanClick(el);
+      }
       return { clicked: elementLabel(el), tag: el.tagName.toLowerCase() };
     }
     case "fill": {
       const el = resolveLiveRef(cmd.ref);
-      setElementValue(el, String(cmd.value ?? ""));
-      await sleep(30);
+      if (cmd.fast || el.tagName === "SELECT") {
+        setElementValue(el, String(cmd.value ?? ""));
+        await sleep(30);
+      } else {
+        await humanType(el, String(cmd.value ?? ""), true);
+      }
       return { filled: elementLabel(el) };
+    }
+    case "type": {
+      const el = cmd.ref ? resolveLiveRef(cmd.ref) : (document.activeElement || document.body);
+      if (cmd.fast) setElementValue(el, String(cmd.value ?? (el as HTMLInputElement).value ?? ""));
+      else await humanType(el, String(cmd.text ?? cmd.value ?? ""), !!cmd.replace);
+      return { typed: elementLabel(el), value: String((el as HTMLInputElement).value ?? (el as HTMLElement).textContent ?? "").slice(0, 120) };
     }
     case "press": {
       const key = String(cmd.key || "Enter");
@@ -741,9 +837,10 @@ async function executeLiveCommand(cmd: any): Promise<any> {
       return { pressed: key };
     }
     case "scroll": {
-      if (cmd.ref) resolveLiveRef(cmd.ref).scrollIntoView({ block: "center" });
-      else window.scrollBy(Number(cmd.x || 0), Number(cmd.y || 0));
-      await sleep(80);
+      if (cmd.ref) resolveLiveRef(cmd.ref).scrollIntoView({ block: "center", behavior: cmd.fast ? "auto" : "smooth" });
+      else if (cmd.fast) window.scrollBy(Number(cmd.x || 0), Number(cmd.y || 0));
+      else window.scrollTo({ top: window.scrollY + Number(cmd.y || 0), left: window.scrollX + Number(cmd.x || 0), behavior: "smooth" });
+      await sleep(cmd.fast ? 80 : 350);
       return { scrollY: Math.round(window.scrollY) };
     }
     case "navigate": {
@@ -754,7 +851,7 @@ async function executeLiveCommand(cmd: any): Promise<any> {
       return { navigatingTo: u.toString() };
     }
     default:
-      throw new Error("unknown live action '" + action + "' (allowed: screen, screenshot, click, fill, press, scroll, navigate)");
+      throw new Error("unknown live action '" + action + "' (allowed: screen, screenshot, click, fill, type, press, scroll, navigate)");
   }
 }
 
@@ -1416,6 +1513,9 @@ class AssistantOverlay {
           payload = { ok: true, action: cmd.action, ...result };
         } catch (e) {
           payload = { ok: false, action: cmd?.action, error: e instanceof Error ? e.message : String(e) };
+        }
+        if (typeof payload.error === "string" && payload.error.startsWith("PAUSED_FOR_HUMAN_VERIFICATION")) {
+          this.setStatus("Paused: human verification on this page — complete it in the tab, then retry.", "err");
         }
         // Fast ack to the bridge first (this is the <100ms path), then the
         // full result (with image) into the OpenCode Live Control session.

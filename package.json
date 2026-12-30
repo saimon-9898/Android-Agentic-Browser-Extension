@@ -1,6 +1,6 @@
 {
   "name": "android-agentic-browser-extension",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "A2BE (Android Agentic Browser Extension): an on-page agentic AI assistant userscript for Android browsers. Draw a region, ask a question, and get answers from a local OpenCode agent with DOM text + visual snapshot context.",
   "main": "index.js",
   "scripts": {
