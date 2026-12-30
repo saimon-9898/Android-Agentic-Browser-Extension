@@ -7,7 +7,7 @@ Draw a region on any webpage, ask a question, and get an answer grounded in what
 
 [![License: ISC](https://img.shields.io/badge/License-ISC-blue.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Android%20%7C%20Termux-3DDC84?logo=android&logoColor=white)](#requirements)
-[![Userscript](https://img.shields.io/badge/type-userscript-orange)](#install)
+[![Userscript + Firefox extension](https://img.shields.io/badge/type-userscript%20%2B%20Firefox%20extension-orange)](#install)
 [![Built with esbuild](https://img.shields.io/badge/built%20with-esbuild-FFCF00?logo=esbuild&logoColor=000)](https://esbuild.github.io/)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](./CONTRIBUTING.md)
 
@@ -26,7 +26,7 @@ Most "AI browser assistants" assume a desktop, a cloud backend, and full browser
 
 **A2BE** takes a different path:
 
-- **Works where Android users actually are** — as a userscript inside mobile browsers (Firefox Android + userscript managers, etc.).
+- **Works where Android users actually are** — as a Firefox extension (MV3) *or* as a userscript inside mobile browsers (Firefox Android + userscript managers, etc.).
 - **Agentic, not just chat** — it talks to a local OpenCode agent, so the answer can live in your agent workflow (overlay, session, or both).
 - **Grounded in what you see** — you select a region; A2BE extracts real DOM text and renders a visual snapshot of that region, so the model gets the right context.
 - **Local-first** — requests go to your local OpenCode server on `127.0.0.1`. No third-party relay baked in.
@@ -45,7 +45,7 @@ Most "AI browser assistants" assume a desktop, a cloud backend, and full browser
 - **🫧 Glass UI** — small floating action button + lightweight liquid-glass panel that stays out of the way.
 - **📱 Android-first** — designed for on-device use with Termux + local OpenCode.
 - **🔌 Zero backend of your own** — just a userscript + your local OpenCode server.
-- **⚡ Tiny build** — single bundled userscript (`dist/opencode-assist.user.js`) built with esbuild.
+- **⚡ Tiny build** — single bundled userscript (`dist/opencode-assist.user.js`) and a signed-extension-ready Firefox package (`dist/android-agentic-browser-extension-<version>-firefox.zip`), both built with esbuild.
 
 ---
 
@@ -104,7 +104,7 @@ Drop a GIF here once you record one:
 - **Android** device (primary target)
 - **[Termux](https://termux.dev/)** (recommended runtime for the local agent)
 - **[OpenCode](https://opencode.ai)** running locally on the device (A2BE auto-discovers common local ports)
-- A browser that supports userscripts, e.g.:
+- Either the **Firefox extension** (Firefox ≥ 140 on desktop, ≥ 142 on Android — the floor set by AMO's `data_collection_permissions`; signed builds install normally on Firefox for Android), or a browser that supports userscripts, e.g.:
   - **Firefox for Android** + a userscript manager (Violentmonkey / Tampermonkey-compatible)
   - Any Android browser setup that can run userscripts
 
@@ -114,7 +114,23 @@ Drop a GIF here once you record one:
 
 ## Install
 
-### Option A — Install the built userscript (quickest)
+### Option A — Firefox extension (Mozilla Add-ons)
+
+The submission-ready package is produced by `pnpm run build`:
+
+- `dist/android-agentic-browser-extension-<version>-firefox.zip` — upload to
+  [addons.mozilla.org](https://addons.mozilla.org/developers/) to publish (see [MOZILLA.md](./MOZILLA.md)
+  for the full checklist, reviewer notes, and privacy text).
+- `dist/firefox/` — load unpacked locally: Firefox → `about:debugging#/runtime/this-firefox`
+  → **Load Temporary Add-on…** → `dist/firefox/manifest.json`
+  (or `pnpm dlx web-ext run --source-dir dist/firefox`).
+
+Then set your local server credentials in the extension options page
+(Add-ons → A2BE → Preferences) or in the on-page panel's password field —
+nothing is hardcoded. Once AMO signs a release, Firefox for Android can
+install that signed build directly from the listing.
+
+### Option B — Install the built userscript (quickest)
 
 1. Make sure your local OpenCode server is running on your Android device.
 2. Install a userscript manager in your mobile browser.
@@ -122,7 +138,7 @@ Drop a GIF here once you record one:
    - [`dist/opencode-assist.user.js`](./dist/opencode-assist.user.js) (raw/install from your host)
 4. Open any webpage — you should see the **A2BE** floating glass button.
 
-### Option B — Serve locally (dev-friendly)
+### Option C — Serve locally (dev-friendly)
 
 The userscript metadata points at a local URL by default:
 
@@ -154,10 +170,12 @@ pnpm run build
 Build output:
 
 ```
-dist/opencode-assist.user.js
+dist/opencode-assist.user.js                                  # userscript (minified)
+dist/firefox/                                                 # unpacked Firefox extension
+dist/android-agentic-browser-extension-<version>-firefox.zip  # package for addons.mozilla.org
 ```
 
-The build bundles `src/main.ts` + `src/snapshot.ts` with esbuild (IIFE, minified) and prepends the userscript metadata from `src/meta.txt`.
+The build bundles `src/main.ts` + `src/snapshot.ts` with esbuild (IIFE) and prepends the userscript metadata from `src/meta.txt` for the userscript. The extension bundle is intentionally **not minified** (AMO reviewers read the submitted code). Either artifact can be built alone: `pnpm run build:userscript` / `pnpm run build:extension`. Validate before submitting with `pnpm run check` and `pnpm dlx web-ext lint --source-dir dist/firefox` — see [MOZILLA.md](./MOZILLA.md).
 
 ---
 
@@ -182,18 +200,13 @@ A2BE connects to a local OpenCode server.
 
 | Setting | Default | Where |
 |---|---|---|
-| API base discovery | auto-probes `127.0.0.1` common ports (`49374`, `4096`, ... ) | `src/main.ts` |
-| Auth | HTTP Basic (`opencode` + local default password) | `src/main.ts` |
-| Download/update URL | `http://127.0.0.1:8787/opencode-assist.user.js` | `src/meta.txt` |
+| API base discovery | auto-probes `127.0.0.1` common ports (`49374`, `4096`, ... ) | panel / extension options |
+| Server base URL | empty = auto-discover; set `http://127.0.0.1:<port>` to pin one | extension options (`api_base`) |
+| Ports to probe | built-in list, then a narrow scan | extension options (`oc_ports`) |
+| Auth | HTTP Basic, **no hardcoded password** — enter your own (empty = no auth header) | on-page panel password field or extension options (`oc_password`, `oc_user`) |
+| Download/update URL (userscript only) | `http://127.0.0.1:8787/opencode-assist.user.js` | `src/meta.txt` |
 
-> **Security note:** the default password is intended for a **local, on-device** OpenCode server. If you expose your server beyond localhost, change credentials and review the script's auth settings. Never point this at an untrusted remote endpoint.
-
-To change the server/password/ports, edit:
-
-- `src/main.ts` → `OC_USER`, `OC_PASSWORD`, `OC_PRIMARY_PORTS`
-- `src/meta.txt` → `@downloadURL`, `@updateURL`, `@connect`
-
-Then rebuild with `pnpm run build`.
+> **Security note (changed in 1.1.0):** earlier builds shipped a default local password in source. That value was removed — you now supply your own credentials in the panel/options — but it remains readable in old git history, so **rotate it** anywhere it was used and treat it as compromised. Settings are stored in `browser.storage.local` (extension) or GM storage (userscript), never in a page's `localStorage`. Never point this at an untrusted remote endpoint: only `127.0.0.1`/`localhost` servers are accepted.
 
 ---
 
@@ -202,12 +215,20 @@ Then rebuild with `pnpm run build`.
 ```text
 .
 ├── src/
-│   ├── main.ts        # Userscript entry: UI, selection, OpenCode client, prompt/response flow
+│   ├── main.ts        # Entry (userscript + content script): UI, selection, OpenCode client, prompt/response flow
 │   ├── snapshot.ts    # Region renderer: draws DOM/text/boxes/images onto a canvas snapshot
 │   └── meta.txt       # Userscript metadata block (==UserScript==)
+├── extension/
+│   ├── manifest.json  # Firefox MV3 manifest (AMO)
+│   ├── background.js  # Loopback-only fetch proxy for the content script
+│   ├── options.html/.css/.js  # Settings page (credentials, server, ports)
+│   └── icons/         # 48px + 128px extension icons
 ├── dist/
-│   └── opencode-assist.user.js  # Built, installable userscript
-├── build.mjs          # esbuild bundler (IIFE, minified, prepends metadata)
+│   ├── opencode-assist.user.js  # Built, installable userscript
+│   ├── firefox/                 # Built, unpacked Firefox extension (load locally / lint)
+│   └── *.zip                    # Package to upload to addons.mozilla.org
+├── MOZILLA.md         # AMO submission checklist + reviewer notes + privacy text
+├── build.mjs          # esbuild bundler (userscript + extension + zip)
 ├── package.json
 ├── CONTRIBUTING.md
 └── LICENSE
@@ -218,7 +239,7 @@ Then rebuild with `pnpm run build`.
 ## Architecture notes
 
 - **No DOM cloning / no iframe snapshotting.** The snapshot renderer (`src/snapshot.ts`) paints an approximation of the selected region directly onto a canvas (backgrounds, borders, text ranges, images/form controls where safe) so it works in sandboxed/Xray userscript worlds.
-- **GM + fallback transport.** Uses `GM_xmlhttpRequest` when available, falls back to `fetch` for harness/testing environments.
+- **Transport per build.** Userscript: `GM_xmlhttpRequest` when available, else `fetch`. Extension: the content script messages `extension/background.js`, which only fetches `http://127.0.0.1|localhost/api/...` (credentials omitted) — the whole network surface is that one small file.
 - **Session-aware.** Reuses a dedicated `Browser Assist` session for overlay-only mode and the user's active session for OpenCode/both modes.
 - **Resilient server discovery.** Probes cached/base ports first, then scans a local port range to find the running OpenCode instance.
 
@@ -228,14 +249,15 @@ Then rebuild with `pnpm run build`.
 
 - A2BE sends the **selected region's extracted text**, **page title/URL**, your **prompt**, and (when available) a **rendered snapshot image** to the **local OpenCode server** you configure.
 - By default it targets `127.0.0.1` only.
-- The script includes a local default password for the default on-device OpenCode setup — **treat it as a local-dev secret** and change it for any non-local / shared setup.
-- Review the code before installing any userscript. This repo is intentionally small and auditable.
+- No password is hardcoded (since 1.1.0). The password shipped in ≤1.0.3 remains in git history — **rotate it** wherever it was used.
+- Review the code before installing. This repo is intentionally small and auditable, and the extension build is submitted unminified for AMO review.
 
 ---
 
 ## Roadmap
 
-- [ ] Settings UI (server URL / port / credentials / model) inside the overlay
+- [x] Settings UI: server password in the overlay; URL/ports/credentials in the extension options page
+- [ ] Modelepicker inside the overlay
 - [ ] One-tap "explain this error" / "summarize" quick actions
 - [ ] Better element picker (DOM node highlight) in addition to rectangle draw
 - [ ] Optional redaction rules before sending page content

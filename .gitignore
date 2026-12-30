@@ -6,3 +6,7 @@ pnpm-debug.log*
 .env
 .env.*
 /data/
+/dist/firefox/
+*.zip
+*.xpi
+.web-ext-artifacts/

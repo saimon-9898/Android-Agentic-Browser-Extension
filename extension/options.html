@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>A2BE — OpenCode Assist settings</title>
+  <link rel="stylesheet" href="options.css">
+</head>
+<body>
+  <main>
+    <h1>A2BE — OpenCode Assist</h1>
+    <p class="note">Connects only to a local OpenCode server on this device
+      (<code>127.0.0.1</code> / <code>localhost</code>). Settings are stored
+      locally in the browser (<code>storage.local</code>) and never sent anywhere else.</p>
+    <form id="form">
+      <label>
+        OpenCode username
+        <input id="oc_user" type="text" autocomplete="username" value="opencode">
+      </label>
+      <label>
+        OpenCode password
+        <input id="oc_password" type="password" autocomplete="off" placeholder="Leave empty if your local server needs no password">
+      </label>
+      <label>
+        Server base URL <span class="hint">(optional — leave empty to auto-discover local ports)</span>
+        <input id="api_base" type="url" inputmode="url" placeholder="http://127.0.0.1:4096">
+      </label>
+      <label>
+        Ports to probe <span class="hint">(optional, comma-separated — overrides auto-discovery ports)</span>
+        <input id="oc_ports" type="text" inputmode="numeric" placeholder="4096, 49374">
+      </label>
+      <div class="row">
+        <button id="save" type="submit">Save settings</button>
+        <span id="status" role="status"></span>
+      </div>
+    </form>
+    <p class="hint">Start OpenCode locally on this device first (for example
+      <code>opencode serve</code> in Termux), then open any web page and use the floating button.</p>
+  </main>
+  <script src="options.js"></script>
+</body>
+</html>

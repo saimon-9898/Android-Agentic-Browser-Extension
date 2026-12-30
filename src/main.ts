@@ -8,13 +8,19 @@
  */
 import { renderSnapshot } from "./snapshot";
 
-const VERSION = "1.0.3";
+// Injected by esbuild (`define`) from package.json — see build.mjs.
+declare const __IS_EXTENSION__: boolean;
+declare const __EXT_VERSION__: string;
+const IS_EXTENSION = __IS_EXTENSION__;
+const VERSION = __EXT_VERSION__;
 const HOST_ID = "ocb-assist-host";
 
-// OpenCode server (local). Default dev password used by the on-device server.
-const OC_USER = "opencode";
-const OC_PASSWORD = "4B0gcscWEvBDSaCOZFJ-TY3meSQbQCHB7jS6bMfCvvM";
+// OpenCode server (local loopback only). No credentials are baked in: the user
+// supplies them in the extension options page / on-page panel (or GM storage
+// for the userscript build) and they are persisted via storeSet below.
+const OC_DEFAULT_USER = "opencode";
 const OC_PRIMARY_PORTS = [49374, 4096, 49372, 49376, 49370, 49378, 4097, 4455, 8080, 3333];
+const SENSITIVE_KEYS = new Set(["oc_password"]);
 
 type Rect = { x: number; y: number; w: number; h: number };
 type TargetMode = "both" | "overlay" | "opencode";
@@ -28,30 +34,105 @@ interface Selection {
 }
 
 // ─── GM / storage / transport helpers ────────────────────────────────────────
+// Userscript build: GM storage, falling back to (per-origin) localStorage for
+// non-sensitive keys only. Extension build: browser.storage.local (never the
+// page's localStorage, which the visited site could read). The extension store
+// is async, so a sync cache is hydrated at boot via hydrateExtensionStorage().
+
+let extStoreCache: Record<string, any> = {};
+let onStorageHydrated: (() => void) | null = null;
+
+function extStorage(): any | null {
+  try {
+    const g: any = globalThis as any;
+    return g.browser && g.browser.storage && g.browser.storage.local
+      ? g.browser.storage.local
+      : g.chrome && g.chrome.storage && g.chrome.storage.local
+        ? g.chrome.storage.local
+        : null;
+  } catch { return null; }
+}
+
+function extRuntime(): any | null {
+  try {
+    const g: any = globalThis as any;
+    return g.browser && g.browser.runtime ? g.browser.runtime
+      : g.chrome && g.chrome.runtime ? g.chrome.runtime : null;
+  } catch { return null; }
+}
 
 function storeGet(key: string, fallback: any): any {
+  if (IS_EXTENSION) {
+    return Object.prototype.hasOwnProperty.call(extStoreCache, key) ? extStoreCache[key] : fallback;
+  }
   try {
     if (typeof (globalThis as any).GM_getValue === "function") {
       const v = (globalThis as any).GM_getValue(key, undefined);
       if (v !== undefined && v !== null) return v;
     }
   } catch { /* ignore */ }
-  try {
-    const raw = localStorage.getItem("ocb_assist_" + key);
-    if (raw !== null) return JSON.parse(raw);
-  } catch { /* ignore */ }
+  if (!SENSITIVE_KEYS.has(key)) {
+    try {
+      const raw = localStorage.getItem("ocb_assist_" + key);
+      if (raw !== null) return JSON.parse(raw);
+    } catch { /* ignore */ }
+  }
   return fallback;
 }
 
 function storeSet(key: string, value: any): void {
+  if (IS_EXTENSION) {
+    extStoreCache[key] = value;
+    const st = extStorage();
+    if (st) {
+      try {
+        const p = st.set({ [key]: value });
+        if (p && typeof p.catch === "function") p.catch(() => { /* ignore */ });
+      } catch { /* ignore */ }
+    }
+    return;
+  }
   try {
     if (typeof (globalThis as any).GM_setValue === "function") {
       (globalThis as any).GM_setValue(key, value);
     }
   } catch { /* ignore */ }
+  if (!SENSITIVE_KEYS.has(key)) {
+    try {
+      localStorage.setItem("ocb_assist_" + key, JSON.stringify(value));
+    } catch { /* ignore */ }
+  }
+}
+
+const STORE_KEYS = ["api_base", "target_mode", "fab_rel", "fab_pos", "oc_user", "oc_password", "oc_ports"];
+
+async function hydrateExtensionStorage(): Promise<void> {
+  if (!IS_EXTENSION) return;
+  const st = extStorage();
+  if (st) {
+    try {
+      const got = await st.get(STORE_KEYS);
+      if (got && typeof got === "object") extStoreCache = { ...extStoreCache, ...got };
+    } catch { /* keep defaults */ }
+  }
+  // Live-sync if the user edits settings on the options page.
   try {
-    localStorage.setItem("ocb_assist_" + key, JSON.stringify(value));
+    const g: any = globalThis as any;
+    const onChanged = g.browser?.storage?.onChanged || g.chrome?.storage?.onChanged;
+    if (onChanged && typeof onChanged.addListener === "function") {
+      onChanged.addListener((changes: any, area: string) => {
+        if (area !== "local") return;
+        for (const k of STORE_KEYS) {
+          if (changes && Object.prototype.hasOwnProperty.call(changes, k)) {
+            extStoreCache[k] = changes[k].newValue;
+            if (k === "api_base") { ocBase = null; ocBaseCached = ""; }
+          }
+        }
+        if (onStorageHydrated) onStorageHydrated();
+      });
+    }
   } catch { /* ignore */ }
+  if (onStorageHydrated) onStorageHydrated();
 }
 
 function hasGM(): boolean {
@@ -67,6 +148,28 @@ async function xhr(opts: {
 }): Promise<{ status: number; text: string }> {
   const method = opts.method || "GET";
   const timeout = opts.timeout ?? 20000;
+  if (IS_EXTENSION) {
+    // Route through the background page (extension/background.js), which only
+    // permits http://127.0.0.1|localhost/api/... requests. This keeps fetches
+    // out of the visited page's CSP/mixed-content rules and lets AMO reviewers
+    // verify the network surface in one small file.
+    const rt = extRuntime();
+    if (rt && typeof rt.sendMessage === "function") {
+      let resp: any = null;
+      let proxyAnswered = false;
+      try {
+        resp = await rt.sendMessage({
+          type: "a2be:xhr", method, url: opts.url,
+          headers: opts.headers || {}, data: opts.data, timeout,
+        });
+        proxyAnswered = true;
+      } catch { /* no receiver (extension reloaded?): fall through to direct fetch */ }
+      if (proxyAnswered) {
+        if (resp && resp.ok) return { status: resp.status || 0, text: resp.text || "" };
+        throw new Error((resp && resp.error) || "Extension background proxy failed");
+      }
+    }
+  }
   if (hasGM()) {
     return await new Promise((resolve, reject) => {
       let settled = false;
@@ -128,16 +231,56 @@ function sleep(ms: number): Promise<void> {
 
 // ─── OpenCode API client ─────────────────────────────────────────────────────
 
-function ocAuth(): string {
-  return "Basic " + btoa(OC_USER + ":" + OC_PASSWORD);
+function ocUser(): string {
+  return String(storeGet("oc_user", OC_DEFAULT_USER) || OC_DEFAULT_USER);
+}
+
+function ocPassword(): string {
+  return String(storeGet("oc_password", "") || "");
+}
+
+function basicAuthHeader(): string {
+  // UTF-8 safe btoa: passwords outside Latin-1 must not throw.
+  const raw = ocUser() + ":" + ocPassword();
+  const bytes = new TextEncoder().encode(raw);
+  let bin = "";
+  bytes.forEach((b) => { bin += String.fromCharCode(b); });
+  return "Basic " + btoa(bin);
+}
+
+function authHeaders(): Record<string, string> {
+  // Only send credentials when the user configured a password; a local
+  // OpenCode server without auth set replies fine without the header.
+  return ocPassword() ? { Authorization: basicAuthHeader() } : {};
+}
+
+function configuredPorts(): number[] {
+  const raw = String(storeGet("oc_ports", "") || "");
+  return raw.split(/[,\s]+/).map((s) => parseInt(s, 10))
+    .filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535);
+}
+
+function normalizeBase(raw: string): string | null {
+  const s = String(raw || "").trim().replace(/\/+$/, "");
+  if (!s) return null;
+  try {
+    const u = new URL(s);
+    const loopback = u.hostname === "127.0.0.1" || u.hostname === "localhost";
+    if (u.protocol !== "http:" || !loopback) return null;
+    return u.origin;
+  } catch { return null; }
 }
 
 function candidatePorts(): number[] {
   const out: number[] = [];
   const seen = new Set<number>();
   const add = (p: number) => { if (!seen.has(p)) { seen.add(p); out.push(p); } };
+  configuredPorts().forEach(add);
   OC_PRIMARY_PORTS.forEach(add);
-  for (let p = 49360; p <= 49440; p += 2) add(p);
+  // Wide scan only as a last resort, and not when the user pinned ports.
+  if (!configuredPorts().length) {
+    for (let p = 49360; p <= 49440; p += 2) add(p);
+  }
   return out;
 }
 
@@ -146,7 +289,7 @@ let ocBaseCached: string = String(storeGet("api_base", "") || "");
 
 async function ocProbe(base: string): Promise<boolean> {
   try {
-    const r = await xhr({ url: base + "/api/info", headers: { Authorization: ocAuth() }, timeout: 800 });
+    const r = await xhr({ url: base + "/api/info", headers: authHeaders(), timeout: 800 });
     return r.status === 200 || r.status === 401;
   } catch {
     return false;
@@ -154,6 +297,14 @@ async function ocProbe(base: string): Promise<boolean> {
 }
 
 async function ocDiscover(force = false): Promise<string> {
+  // An explicitly configured server (options page / panel) wins and is not
+  // silently replaced by port scanning.
+  const explicit = normalizeBase(String(storeGet("api_base", "") || ""));
+  if (explicit) {
+    if (!force && ocBase === explicit) return explicit;
+    if (await ocProbe(explicit)) { ocBase = explicit; return explicit; }
+    throw new Error("Can't reach the configured OpenCode server at " + explicit + ". Check Settings — is OpenCode running there?");
+  }
   if (!force && ocBase) return ocBase;
   if (!force && ocBaseCached) {
     if (await ocProbe(ocBaseCached)) { ocBase = ocBaseCached; return ocBase; }
@@ -183,7 +334,7 @@ async function ocReq(
     r = await xhr({
       method,
       url: base + path,
-      headers: { "Content-Type": "application/json", Authorization: ocAuth() },
+      headers: { "Content-Type": "application/json", ...authHeaders() },
       data,
       timeout: opts.timeout ?? 20000,
     });
@@ -676,6 +827,7 @@ button, textarea, input { font: inherit; }
 }
 .prompt::placeholder { color: rgba(60,60,67,.45); }
 .prompt:focus { border-color: rgba(63,124,240,.55); box-shadow: 0 0 0 3px rgba(63,124,240,.15); }
+.pw { min-height: 0; height: 40px; padding: 9px 14px; font-size: 13px; }
 @media (prefers-color-scheme: dark) {
   .prompt { background: rgba(0,0,0,.24); color: #f5f5f7; border: 1px solid rgba(255,255,255,.12); }
   .prompt::placeholder { color: rgba(235,235,245,.35); }
@@ -755,6 +907,7 @@ class AssistantOverlay {
   panel!: HTMLDivElement;
   fab!: HTMLButtonElement;
   promptEl!: HTMLTextAreaElement;
+  pwEl!: HTMLInputElement;
   statusEl!: HTMLDivElement;
   resultEl!: HTMLDivElement;
   sendBtn!: HTMLButtonElement;
@@ -783,7 +936,7 @@ class AssistantOverlay {
     this.host.id = HOST_ID;
     try {
       const g: any = typeof globalThis !== "undefined" ? globalThis : {};
-      this.host.dataset.version = (g.GM_info && g.GM_info.script && g.GM_info.script.version) || "dev";
+      this.host.dataset.version = (g.GM_info && g.GM_info.script && g.GM_info.script.version) || VERSION;
     } catch { /* ignore */ }
     this.host.style.all = "initial";
     this.host.style.position = "fixed";
@@ -861,6 +1014,7 @@ class AssistantOverlay {
           <span class="sel" data-ref="sel">No area selected</span>
         </div>
         <textarea class="prompt" data-ref="prompt" rows="3" enterkeyhint="send" placeholder="Ask or command… (e.g. 'Explain this', 'Summarize', 'What is wrong here?')"></textarea>
+        <input class="prompt pw" data-ref="pw" type="password" autocomplete="off" aria-label="Local OpenCode server password" placeholder="Local server password (only if your OpenCode server requires one — stored on this device only)">
         <div class="row wrap">
           <div class="seg" role="radiogroup" aria-label="Where to send">
             <label class="seg-item"><input type="radio" name="ocb-target" value="both"><span>Both</span></label>
@@ -880,6 +1034,11 @@ class AssistantOverlay {
       if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { void this.submit(); e.preventDefault(); }
     });
     this.promptEl = p.querySelector('[data-ref="prompt"]') as HTMLTextAreaElement;
+    this.pwEl = p.querySelector('[data-ref="pw"]') as HTMLInputElement;
+    this.pwEl.value = String(storeGet("oc_password", "") || "");
+    this.pwEl.addEventListener("change", () => {
+      storeSet("oc_password", this.pwEl.value || "");
+    });
     this.statusEl = p.querySelector('[data-ref="status"]') as HTMLDivElement;
     this.resultEl = p.querySelector('[data-ref="result"]') as HTMLDivElement;
     this.sendBtn = p.querySelector('[data-act="send"]') as HTMLButtonElement;
@@ -1051,6 +1210,22 @@ class AssistantOverlay {
     this.resultEl.textContent = text || "";
     this.resultEl.classList.toggle("empty", !text);
     this.resultEl.scrollTop = 0;
+  }
+
+  refreshSettings() {
+    // Extension storage hydrates asynchronously (or changes on the options
+    // page): pull the latest values into the already-mounted panel.
+    if (this.pwEl && document.activeElement !== this.pwEl) {
+      this.pwEl.value = String(storeGet("oc_password", "") || "");
+    }
+    const savedMode = storeGet("target_mode", this.mode);
+    if (savedMode === "both" || savedMode === "overlay" || savedMode === "opencode") {
+      this.mode = savedMode;
+      const radio = this.shadow?.querySelector(`input[name="ocb-target"][value="${this.mode}"]`) as HTMLInputElement | null;
+      if (radio) radio.checked = true;
+    }
+    this.loadFabPos();
+    if (!this.dragging) this.positionFab();
   }
 
   private refreshControls() {
@@ -1274,23 +1449,32 @@ class AssistantOverlay {
 
 // ─── Boot ────────────────────────────────────────────────────────────────────
 
-function boot() {
+async function boot() {
   if (window.top !== window.self) return;
+  if (document.getElementById(HOST_ID)) return;
+  // Extension storage is async: hydrate before first mount so the saved mode,
+  // FAB position and credentials are correct on the first paint.
+  await hydrateExtensionStorage();
   if (document.getElementById(HOST_ID)) return;
   try {
     const overlay = new AssistantOverlay();
     overlay.mount();
-    (globalThis as any).__OCB_ASSIST__ = {
-      version: VERSION,
-      overlay,
-      captureSelection,
-      runAssist,
-      extractTextInRect,
-      listSessions,
-    };
+    onStorageHydrated = () => overlay.refreshSettings();
+    if (!IS_EXTENSION) {
+      // Userscript-only debugging handle (content scripts are isolated from
+      // the page anyway, but keep the extension surface minimal).
+      (globalThis as any).__OCB_ASSIST__ = {
+        version: VERSION,
+        overlay,
+        captureSelection,
+        runAssist,
+        extractTextInRect,
+        listSessions,
+      };
+    }
   } catch (e) {
     console.error("[ocb-assist] mount failed", e);
   }
 }
 
-boot();
+void boot();

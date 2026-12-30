@@ -1,0 +1,48 @@
+{
+  "manifest_version": 3,
+  "name": "A2BE — OpenCode Assist",
+  "version": "1.1.0",
+  "description": "Draw an area on any page, ask a local OpenCode agent about it, and read the reply on-page and/or in OpenCode.",
+  "icons": {
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_icon": {
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    },
+    "default_title": "A2BE — OpenCode Assist"
+  },
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "permissions": ["storage"],
+  "host_permissions": [
+    "*://127.0.0.1/*",
+    "*://localhost/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": ["*://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle",
+      "all_frames": false
+    }
+  ],
+  "options_ui": {
+    "page": "options.html"
+  },
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "a2be-opencode-assist@saimon-9898.github.io",
+      "strict_min_version": "140.0",
+      "data_collection_permissions": {
+        "required": ["websiteContent"]
+      }
+    },
+    "gecko_android": {
+      "strict_min_version": "142.0"
+    }
+  }
+}
