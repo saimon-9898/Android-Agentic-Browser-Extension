@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "A2BE — OpenCode Assist",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "description": "Draw an area on any page, ask a local OpenCode agent about it, and read the reply on-page and/or in OpenCode.",
   "icons": {
     "48": "icons/icon-48.png",

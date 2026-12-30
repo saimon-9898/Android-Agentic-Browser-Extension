@@ -128,3 +128,12 @@ It was removed in 1.1.0, but anyone with the old repo history can still
 read it: **rotate that password** on any device where it was used, and do
 not reuse it. The old value remains in git history and must be treated
 as compromised.
+
+## Live control (1.2.0) — local builds only, do not submit
+
+Version 1.2.0 adds an eye-toggle "live view" that lets the user's local agent fetch
+and act on the open tab (screen/screenshot/elements, click/fill/press/scroll/navigate)
+through a loopback Rust bridge (`tools/live-bridge/server.rs`, port 4098), with the
+OpenCode session as fallback. This is intentional for sideloaded/local use, but it is
+**not** part of the AMO submission: submit the 1.1.1 build (or a later build with live
+control removed) to match the reviewer notes above.

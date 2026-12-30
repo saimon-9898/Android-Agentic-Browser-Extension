@@ -135,8 +135,8 @@ export function renderSnapshot(rect: SnapRect, hostId: string): string {
   const t0 = now();
   let visited = 0;
   let textBudget = 5000;
-  const NODE_BUDGET = 6000;
-  const TIME_BUDGET_MS = 500;
+  const NODE_BUDGET = 4500;
+  const TIME_BUDGET_MS = 350;
 
   function radiusOf(cs: CSSStyleDeclaration, w: number, h: number): number {
     const tl = parseFloat(cs.borderTopLeftRadius) || 0;

@@ -44,6 +44,7 @@ Most "AI browser assistants" assume a desktop, a cloud backend, and full browser
   - **OpenCode** — send directly into your active OpenCode session.
 - **🫧 Glass UI** — small floating action button + lightweight liquid-glass panel that stays out of the way.
 - **📱 Android-first** — designed for on-device use with Termux + local OpenCode.
+- **👁 Live view (eye toggle)** — when on, your local agent can fetch the live tab (screen text, screenshot, indexed elements) and click / fill / press / scroll / navigate it, via a &lt;100 ms local push bridge. Off by default; allowlisted actions only, never arbitrary script execution.
 - **🔌 Zero backend of your own** — just a userscript + your local OpenCode server.
 - **⚡ Tiny build** — single bundled userscript (`dist/opencode-assist.user.js`) and a signed-extension-ready Firefox package (`dist/android-agentic-browser-extension-<version>-firefox.zip`), both built with esbuild.
 
@@ -191,6 +192,10 @@ The build bundles `src/main.ts` + `src/snapshot.ts` with esbuild (IIFE) and prep
    - *"Extract the key details from this product card."*
 5. Choose where the answer goes: **Both / Overlay / OpenCode**.
 6. Read the reply in the on-page glass panel.
+
+### Live view (eye button)
+
+Tap the **eye** in the panel header to let your local agent work in the open tab in real time. It polls nothing when idle: run the bundled Rust bridge (`rustc -O tools/live-bridge/server.rs -o tools/live-bridge/a2be-live-bridge && ./tools/live-bridge/a2be-live-bridge`, port 4098) and commands are pushed to the tab in milliseconds (`POST localhost:4098/cmd {"id":"1","action":"screen"}` → ack at `GET localhost:4098/reports`). Full results (including screenshots) also land in the `A2BE Live Control` OpenCode session. Allowed actions: `screen`, `screenshot`, `click`, `fill`, `press`, `scroll`, `navigate` — addressed by element index/text/selector from the last screen fetch. Toggling the eye off stops everything immediately. Local/sideloaded builds only — see the AMO note in [MOZILLA.md](./MOZILLA.md).
 
 ---
 

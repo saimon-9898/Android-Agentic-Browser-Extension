@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         OpenCode Assist
 // @namespace    opencode.assist.local
-// @version      1.1.1
+// @version      1.2.0
 // @description  On-page AI assistant: floating glass button on every tab, draw an area, type a command, get the answer in a glass popup and/or in OpenCode.
 // @author       OpenCode
 // @match        *://*/*

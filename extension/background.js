@@ -10,6 +10,63 @@
  */
 const MESSAGE_TYPE = "a2be:xhr";
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost"]);
+// Live-view push channel (eye toggle): SSE stream from the local bridge
+// server (tools/live-bridge/server.py). Commands arrive here and are
+// broadcast to content scripts; each tab only acts while its eye is on.
+const LIVE_BRIDGE_EVENTS = "http://127.0.0.1:4098/events";
+let liveStreamAbort = null;
+// Tabs that asked to receive live commands (eye on). Tracked per-tab because
+// runtime.sendMessage does not reach content scripts in Chromium; Firefox
+// gets both paths (deduped by command id in the content script).
+const liveTabIds = new Set();
+if (chrome.tabs && chrome.tabs.onRemoved) {
+  chrome.tabs.onRemoved.addListener((tabId) => liveTabIds.delete(tabId));
+}
+
+async function runLiveStream() {
+  const ctrl = new AbortController();
+  liveStreamAbort = ctrl;
+  try {
+    const res = await fetch(LIVE_BRIDGE_EVENTS, { signal: ctrl.signal, headers: { Accept: "text/event-stream" } });
+    if (!res.ok || !res.body) throw new Error("live bridge status " + res.status);
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line.startsWith("data:")) continue;
+        try {
+          const cmd = JSON.parse(line.slice(5).trim());
+          const msg = { type: "a2be:live_cmd", cmd };
+          chrome.runtime.sendMessage(msg).catch(() => { /* no extension page */ });
+          for (const tabId of liveTabIds) {
+            try {
+              const p = chrome.tabs.sendMessage(tabId, msg);
+              if (p && p.catch) p.catch(() => liveTabIds.delete(tabId));
+            } catch { liveTabIds.delete(tabId); }
+          }
+        } catch { /* ignore malformed frame */ }
+      }
+    }
+  } catch { /* bridge down / aborted: content-side session polling is the fallback */ }
+  finally { if (liveStreamAbort === ctrl) liveStreamAbort = null; }
+}
+
+chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg && msg.type === "a2be:live_subscribe") {
+    if (sender && sender.tab && typeof sender.tab.id === "number") liveTabIds.add(sender.tab.id);
+    if (!liveStreamAbort) runLiveStream();
+    sendResponse({ ok: true, subscribed: true });
+    return undefined;
+  }
+  return undefined;
+});
 
 function isAllowedUrl(raw) {
   let u;

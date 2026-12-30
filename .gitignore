@@ -10,3 +10,4 @@ pnpm-debug.log*
 *.zip
 *.xpi
 .web-ext-artifacts/
+tools/live-bridge/a2be-live-bridge

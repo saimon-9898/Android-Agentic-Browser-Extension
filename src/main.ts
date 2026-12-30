@@ -287,13 +287,26 @@ function candidatePorts(): number[] {
 let ocBase: string | null = null;
 let ocBaseCached: string = String(storeGet("api_base", "") || "");
 
-async function ocProbe(base: string): Promise<boolean> {
+async function ocProbe(base: string, timeout = 800): Promise<boolean> {
   try {
-    const r = await xhr({ url: base + "/api/info", headers: authHeaders(), timeout: 800 });
+    const r = await xhr({ url: base + "/api/info", headers: authHeaders(), timeout });
     return r.status === 200 || r.status === 401;
   } catch {
     return false;
   }
+}
+
+/** Probe bases in small parallel batches (order-preserving): server-down
+ *  discovery drops from ~80 sequential timeouts to a few hundred ms. */
+async function ocProbeAny(bases: string[]): Promise<string | null> {
+  const BATCH = 8;
+  for (let i = 0; i < bases.length; i += BATCH) {
+    const batch = bases.slice(i, i + BATCH);
+    const results = await Promise.all(batch.map(async (b) => ({ b, ok: await ocProbe(b, 400) })));
+    const hit = results.find((r) => r.ok);
+    if (hit) return hit.b;
+  }
+  return null;
 }
 
 async function ocDiscover(force = false): Promise<string> {
@@ -309,14 +322,12 @@ async function ocDiscover(force = false): Promise<string> {
   if (!force && ocBaseCached) {
     if (await ocProbe(ocBaseCached)) { ocBase = ocBaseCached; return ocBase; }
   }
-  for (const port of candidatePorts()) {
-    const base = "http://127.0.0.1:" + port;
-    if (await ocProbe(base)) {
-      ocBase = base;
-      ocBaseCached = base;
-      storeSet("api_base", base);
-      return base;
-    }
+  const found = await ocProbeAny(candidatePorts().map((p) => "http://127.0.0.1:" + p));
+  if (found) {
+    ocBase = found;
+    ocBaseCached = found;
+    storeSet("api_base", found);
+    return found;
   }
   throw new Error("Can't reach the OpenCode server on this phone (127.0.0.1). Is OpenCode running?");
 }
@@ -388,20 +399,36 @@ async function createAssistSession(): Promise<string> {
   return id;
 }
 
+// Session-id caches (30s TTL): live polling and repeated submits would
+// otherwise re-fetch the session list on every call.
+let assistSessionCache: { id: string; at: number } | null = null;
+let userSessionCache: { id: string; at: number } | null = null;
+const SESSION_CACHE_TTL = 30000;
+
 async function getAssistSession(): Promise<string> {
+  if (assistSessionCache && Date.now() - assistSessionCache.at < SESSION_CACHE_TTL) return assistSessionCache.id;
   try {
     const list = await listSessions(40);
     const found = list.find(isAssistSession);
-    if (found) return found.id as string;
+    if (found) {
+      assistSessionCache = { id: found.id as string, at: Date.now() };
+      return assistSessionCache.id;
+    }
   } catch { /* ignore */ }
-  return createAssistSession();
+  const id = await createAssistSession();
+  assistSessionCache = { id, at: Date.now() };
+  return id;
 }
 
 async function getUserSession(): Promise<string> {
+  if (userSessionCache && Date.now() - userSessionCache.at < SESSION_CACHE_TTL) return userSessionCache.id;
   try {
     const list = await listSessions(40);
-    const cand = list.find((s) => !isAssistSession(s));
-    if (cand) return cand.id as string;
+    const cand = list.find((s) => !isAssistSession(s) && s.title !== LIVE_CONTROL_TITLE);
+    if (cand) {
+      userSessionCache = { id: cand.id as string, at: Date.now() };
+      return userSessionCache.id;
+    }
   } catch { /* ignore */ }
   return getAssistSession();
 }
@@ -517,7 +544,7 @@ async function runAssist(input: {
   const deadline = Date.now() + 15000;
   for (;;) {
     try {
-      const payload = await ocReq(`/api/session/${encodeURIComponent(target)}/message?limit=20`, { timeout: 12000 });
+      const payload = await ocReq(`/api/session/${encodeURIComponent(target)}/message?limit=10`, { timeout: 12000 });
       const items = normalizeList(payload, ["messages", "items"]);
       reply = pickReply(items, userTime);
       if (reply) break;
@@ -532,6 +559,225 @@ async function runAssist(input: {
     sessionID: target,
     text: reply || "No reply text yet — open OpenCode to see the response.",
   };
+}
+
+// ─── Live view / agent control (eye toggle) ──────────────────────────────────
+// When the user turns the eye on, this tab polls a dedicated OpenCode session
+// ("A2BE Live Control") for commands prefixed `A2BE_CMD:` and posts results
+// back as `A2BE_RESULT:`. Only the allowlisted actions below exist — there is
+// deliberately no eval / arbitrary-script execution. Commands can only arrive
+// from the user's own configured local OpenCode server, and polling stops the
+// moment the eye is toggled off.
+
+const LIVE_CONTROL_TITLE = "A2BE Live Control";
+const LIVE_CMD_PREFIX = "A2BE_CMD:";
+const LIVE_RESULT_PREFIX = "A2BE_RESULT:";
+
+async function getControlSession(): Promise<string> {
+  try {
+    const list = await listSessions(40);
+    const found = list.find((s) => s && s.title === LIVE_CONTROL_TITLE);
+    if (found) return found.id as string;
+  } catch { /* ignore */ }
+  const created = await ocReq("/api/session", { method: "POST", body: { title: LIVE_CONTROL_TITLE }, timeout: 15000 });
+  const id = created?.data?.id || created?.id;
+  if (!id) throw new Error("Could not create/find the Live Control session");
+  return id;
+}
+
+type LiveRef = { index?: number; text?: string; selector?: string };
+interface LiveElementInfo {
+  index: number; tag: string; label: string; href?: string; type?: string;
+  rect: { x: number; y: number; w: number; h: number };
+}
+
+const LIVE_SELECTOR = 'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="textbox"],[contenteditable="true"]';
+
+function elementLabel(el: Element): string {
+  const aria = el.getAttribute("aria-label") || "";
+  // textContent, not innerText: innerText forces a full-page reflow per call.
+  const own = el.textContent || "";
+  const val = (el as HTMLInputElement).value || "";
+  const sub = String(aria || own || val || el.getAttribute("placeholder") || el.getAttribute("name") || el.id || "")
+    .replace(/\s+/g, " ").trim().slice(0, 90);
+  return sub;
+}
+
+function collectInteractive(): Element[] {
+  const raw = Array.from(document.querySelectorAll(LIVE_SELECTOR));
+  const out: Element[] = [];
+  for (const el of raw) {
+    if (el.closest("#" + HOST_ID)) continue;
+    if (out.some((o) => o.contains(el) || el.contains(o))) {
+      // Keep the outermost interactive ancestor only.
+      if (out.some((o) => o.contains(el))) continue;
+      for (let i = out.length - 1; i >= 0; i--) if (el.contains(out[i])) out.splice(i, 1);
+    }
+    let visible = false;
+    try {
+      const r = el.getBoundingClientRect();
+      // checkVisibility() avoids a getComputedStyle reflow per element.
+      const cv = (el as any).checkVisibility as ((opts?: any) => boolean) | undefined;
+      visible = r.width > 0 && r.height > 0 && (typeof cv !== "function" || cv.call(el, { checkOpacity: false, checkVisibilityCSS: true }));
+    } catch { visible = false; }
+    if (visible) out.push(el);
+    if (out.length >= 120) break;
+  }
+  return out;
+}
+
+function describeInteractive(list: Element[]): LiveElementInfo[] {
+  return list.map((el, index) => {
+    const r = el.getBoundingClientRect();
+    const info: LiveElementInfo = {
+      index, tag: el.tagName.toLowerCase(), label: elementLabel(el),
+      rect: { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) },
+    };
+    const href = el.getAttribute("href");
+    if (href) info.href = href.slice(0, 120);
+    const t = (el as HTMLInputElement).type;
+    if (t) info.type = t;
+    return info;
+  });
+}
+
+function resolveLiveRef(ref: LiveRef | undefined): Element {
+  if (!ref || (ref.index === undefined && !ref.text && !ref.selector)) {
+    throw new Error("command needs a ref: {index} or {text} or {selector}");
+  }
+  const list = collectInteractive();
+  if (typeof ref.index === "number") {
+    const el = list[ref.index];
+    if (!el) throw new Error("no interactive element at index " + ref.index);
+    if (ref.text && !elementLabel(el).toLowerCase().includes(String(ref.text).toLowerCase())) {
+      throw new Error("element " + ref.index + " no longer matches text '" + ref.text + "': " + elementLabel(el));
+    }
+    return el;
+  }
+  if (ref.selector) {
+    let el: Element | null = null;
+    try { el = document.querySelector(ref.selector); } catch { el = null; }
+    if (el) return el;
+    throw new Error("selector matched nothing: " + ref.selector);
+  }
+  const q = String(ref.text || "").toLowerCase();
+  const found = list.find((el) => elementLabel(el).toLowerCase().includes(q));
+  if (!found) throw new Error("no visible element matching text '" + ref.text + "'");
+  return found;
+}
+
+function liveScreenSummary(): any {
+  const vp = visibleRect();
+  // Bounded viewport extraction (node/char budgets inside) instead of a
+  // full-page innerText reflow on huge pages.
+  const text = extractTextInRect({ x: vp.l, y: vp.t, w: vp.w, h: vp.h }).slice(0, 8000);
+  return {
+    url: location.href, title: document.title,
+    viewport: { w: Math.round(vp.w), h: Math.round(vp.h), scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY) },
+    text, elements: describeInteractive(collectInteractive()),
+  };
+}
+
+function setElementValue(el: Element, value: string): void {
+  const tag = el.tagName;
+  el.scrollIntoView({ block: "center" });
+  (el as HTMLElement).focus();
+  if (tag === "SELECT") {
+    const sel = el as HTMLSelectElement;
+    const opt = Array.from(sel.options).find((o) => o.value === value || o.textContent?.trim() === value);
+    if (!opt) throw new Error("no <option> matching '" + value + "'");
+    sel.value = opt.value;
+  } else if (el.getAttribute("contenteditable") === "true" || tag === "TEXTAREA" || (el as HTMLInputElement).type !== "checkbox") {
+    if (el.getAttribute("contenteditable") === "true") {
+      document.execCommand("selectAll", false, undefined);
+      if (!document.execCommand("insertText", false, value)) el.textContent = value;
+    } else {
+      const input = el as HTMLInputElement;
+      const setter = Object.getOwnPropertyDescriptor(
+        tag === "TEXTAREA" ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype, "value")?.set;
+      if (setter) setter.call(input, value); else input.value = value;
+    }
+  } else {
+    throw new Error("cannot fill element <" + tag.toLowerCase() + ">");
+  }
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+  el.dispatchEvent(new Event("change", { bubbles: true }));
+}
+
+async function executeLiveCommand(cmd: any): Promise<any> {
+  const action = String(cmd?.action || "");
+  switch (action) {
+    case "screen":
+      return liveScreenSummary();
+    case "screenshot": {
+      const vp = visibleRect();
+      const sel = await captureSelection({ x: vp.l, y: vp.t, w: vp.w, h: vp.h });
+      return { ...liveScreenSummary(), imageName: "live-screen.png", imageDescription: "Live screen of " + location.href, imageDataUrl: sel.imageDataUrl, imageError: sel.imageError };
+    }
+    case "click": {
+      const el = resolveLiveRef(cmd.ref);
+      el.scrollIntoView({ block: "center" });
+      await sleep(30);
+      (el as HTMLElement).focus?.();
+      (el as HTMLElement).click();
+      await sleep(40);
+      return { clicked: elementLabel(el), tag: el.tagName.toLowerCase() };
+    }
+    case "fill": {
+      const el = resolveLiveRef(cmd.ref);
+      setElementValue(el, String(cmd.value ?? ""));
+      await sleep(30);
+      return { filled: elementLabel(el) };
+    }
+    case "press": {
+      const key = String(cmd.key || "Enter");
+      const target = cmd.ref ? resolveLiveRef(cmd.ref) : (document.activeElement || document.body);
+      (target as HTMLElement).focus?.();
+      const init = { key, code: key === "Enter" ? "Enter" : key, bubbles: true, cancelable: true };
+      target.dispatchEvent(new KeyboardEvent("keydown", init));
+      target.dispatchEvent(new KeyboardEvent("keypress", init));
+      target.dispatchEvent(new KeyboardEvent("keyup", init));
+      await sleep(50);
+      return { pressed: key };
+    }
+    case "scroll": {
+      if (cmd.ref) resolveLiveRef(cmd.ref).scrollIntoView({ block: "center" });
+      else window.scrollBy(Number(cmd.x || 0), Number(cmd.y || 0));
+      await sleep(80);
+      return { scrollY: Math.round(window.scrollY) };
+    }
+    case "navigate": {
+      let u: URL;
+      try { u = new URL(String(cmd.url || "")); } catch { throw new Error("navigate needs an absolute http(s) URL"); }
+      if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error("navigate only allows http(s) URLs");
+      location.href = u.toString();
+      return { navigatingTo: u.toString() };
+    }
+    default:
+      throw new Error("unknown live action '" + action + "' (allowed: screen, screenshot, click, fill, press, scroll, navigate)");
+  }
+}
+
+async function pingLiveBridge(): Promise<boolean> {
+  try {
+    const ac = new AbortController();
+    const t = setTimeout(() => ac.abort(), 600);
+    try {
+      const r = await fetch("http://127.0.0.1:4098/ping", { signal: ac.signal });
+      return r.ok;
+    } finally { clearTimeout(t); }
+  } catch { return false; }
+}
+
+async function postLiveResult(sessionId: string, id: string, payload: any): Promise<void> {
+  const { imageDataUrl, imageName, imageDescription, ...rest } = payload || {};
+  let text = LIVE_RESULT_PREFIX + JSON.stringify({ id, ...rest });
+  if (text.length > 12000) text = text.slice(0, 12000) + "…(truncated)";
+  const body: any = { text };
+  if (imageDataUrl) {
+    body.files = [{ uri: imageDataUrl, name: imageName || "live-screen.png", description: imageDescription || "Live screen snapshot" }];
+  }
+  await ocReq(`/api/session/${encodeURIComponent(sessionId)}/prompt`, { method: "POST", body, timeout: 45000 });
 }
 
 // ─── Capture: DOM text + rendered screenshot of the selected area ────────────
@@ -578,6 +824,10 @@ function extractTextInRect(rect: Rect): string {
   let charCount = 0;
 
   try {
+    // Cache the last parent's computed style: consecutive text nodes usually
+    // share a parent, and getComputedStyle is a reflow-forcing call.
+    let lastCsEl: Element | null = null;
+    let lastCs: CSSStyleDeclaration | null = null;
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
       acceptNode(node: Node): number {
         const val = node.nodeValue;
@@ -585,7 +835,8 @@ function extractTextInRect(rect: Rect): string {
         const el = node.parentElement;
         if (!el) return NodeFilter.FILTER_REJECT;
         if (SKIP.has(el.tagName)) return NodeFilter.FILTER_REJECT;
-        const cs = window.getComputedStyle(el);
+        if (el !== lastCsEl) { lastCsEl = el; lastCs = window.getComputedStyle(el); }
+        const cs = lastCs;
         if (cs && (cs.visibility === "hidden" || cs.display === "none" || parseFloat(cs.opacity || "1") === 0)) {
           return NodeFilter.FILTER_REJECT;
         }
@@ -715,6 +966,7 @@ const ICON_SPARK = `<svg width="24" height="24" viewBox="0 0 24 24" fill="none" 
 const ICON_SPARK_SM = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 2l1.8 4.7L18.5 8.5l-4.7 1.8L12 15l-1.8-4.7L5.5 8.5l4.7-1.8L12 2Z" fill="currentColor"/></svg>`;
 const ICON_X = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>`;
 const ICON_PEN = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5Z"/></svg>`;
+const ICON_EYE = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M2.5 12S6 4.5 12 4.5 21.5 12 21.5 12 18 19.5 12 19.5 2.5 12 2.5 12Z"/><circle cx="12" cy="12" r="3.2"/></svg>`;
 
 const CSS = `
 :host { all: initial; }
@@ -785,6 +1037,7 @@ button, textarea, input { font: inherit; }
   backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
 }
 .iconbtn:active { background: rgba(120,120,128,.30); }
+.iconbtn.on { background: linear-gradient(180deg, #6ea0ff, #3f7cf0); color: #fff; box-shadow: 0 2px 8px rgba(63,124,240,.45), inset 0 1px 0 rgba(255,255,255,.45); }
 .body { padding: 11px 14px 15px; display: flex; flex-direction: column; gap: 9px; }
 .hint { color: rgba(60,60,67,.72); font-size: 12px; margin: 0 2px; }
 @media (prefers-color-scheme: dark) { .hint { color: rgba(235,235,245,.62); } }
@@ -912,6 +1165,17 @@ class AssistantOverlay {
   resultEl!: HTMLDivElement;
   sendBtn!: HTMLButtonElement;
   drawBtn!: HTMLButtonElement;
+  liveBtn!: HTMLButtonElement;
+  liveOn = false;
+  private liveTimer: number | null = null;
+  private liveBusy = false;
+  private livePolling = false;
+  private liveQueue: any[] = [];
+  private liveSessionId: string | null = null;
+  private liveDoneCmds = new Set<string>();
+  private liveBridgeOk = false;
+  private liveNextFallbackAt = 0;
+  private liveListenerRegistered = false;
   previewEl!: HTMLImageElement;
   selEl!: HTMLSpanElement;
   drawLayer: HTMLDivElement | null = null;
@@ -963,6 +1227,7 @@ class AssistantOverlay {
       "touchstart", "touchend", "touchmove", "contextmenu", "keydown", "keyup", "keypress", "input", "change",
       "wheel", "focusin", "focusout"].forEach((t) => this.host.addEventListener(t, swallow, false));
 
+    this.ensureLiveListener();
     this.loadFabPos();
     this.positionFab();
     this.initFabDrag();
@@ -982,7 +1247,7 @@ class AssistantOverlay {
     } catch { /* ignore */ }
     // Safety net: the layout viewport on mobile browsers can change without a
     // resize event (keyboard close, toolbar show/hide). Re-anchor periodically.
-    this.vpTimer = window.setInterval(onVp, 1000);
+    this.vpTimer = window.setInterval(() => { if (!document.hidden) onVp(); }, 2000);
     this.refreshControls();
   }
 
@@ -1004,7 +1269,10 @@ class AssistantOverlay {
     p.innerHTML = `
       <div class="head">
         <div class="title"><span class="logo">${ICON_SPARK_SM}</span><span>OpenCode Assist</span></div>
-        <button class="iconbtn" data-act="close" aria-label="Close">${ICON_X}</button>
+        <div class="row">
+          <button class="iconbtn" data-act="live" aria-label="Toggle live agent view and control" aria-pressed="false" title="Live view: let the agent fetch and control this tab">${ICON_EYE}</button>
+          <button class="iconbtn" data-act="close" aria-label="Close">${ICON_X}</button>
+        </div>
       </div>
       <div class="body">
         <div class="hint">Draw an area on the page, then tell the agent what to do.</div>
@@ -1043,6 +1311,7 @@ class AssistantOverlay {
     this.resultEl = p.querySelector('[data-ref="result"]') as HTMLDivElement;
     this.sendBtn = p.querySelector('[data-act="send"]') as HTMLButtonElement;
     this.drawBtn = p.querySelector('[data-act="draw"]') as HTMLButtonElement;
+    this.liveBtn = p.querySelector('[data-act="live"]') as HTMLButtonElement;
     this.previewEl = p.querySelector('[data-ref="preview"]') as HTMLImageElement;
     this.selEl = p.querySelector('[data-ref="sel"]') as HTMLSpanElement;
     const radio = p.querySelector(`input[name="ocb-target"][value="${this.mode}"]`) as HTMLInputElement | null;
@@ -1067,6 +1336,7 @@ class AssistantOverlay {
     const act = btn.getAttribute("data-act");
     if (act === "close") this.toggle(false);
     else if (act === "draw") this.startDraw();
+    else if (act === "live") this.toggleLive();
     else if (act === "send") void this.submit();
   }
 
@@ -1075,6 +1345,123 @@ class AssistantOverlay {
     this.panel.classList.toggle("hidden", !this.open);
     this.fab.classList.toggle("active", this.open);
     if (this.open) this.positionPanel();
+  }
+
+  toggleLive(force?: boolean) {
+    this.liveOn = typeof force === "boolean" ? force : !this.liveOn;
+    this.liveBtn.classList.toggle("on", this.liveOn);
+    this.liveBtn.setAttribute("aria-pressed", this.liveOn ? "true" : "false");
+    if (this.liveOn) {
+      this.setStatus("Live view ON — your agent can fetch this tab (screen, text, elements) and click/fill/navigate here…", "ok");
+      // Push path first (<100ms): subscribe via background to the bridge SSE
+      // stream. Session polling remains only as a slow fallback.
+      const rt = extRuntime();
+      if (rt && typeof rt.sendMessage === "function") {
+        try { const p = rt.sendMessage({ type: "a2be:live_subscribe" }); if (p && p.catch) p.catch(() => { /* ignore */ }); } catch { /* ignore */ }
+      }
+      void (async () => {
+        this.liveBridgeOk = await pingLiveBridge();
+        this.liveNextFallbackAt = this.liveBridgeOk ? Date.now() + 10000 : 0;
+        if (!this.liveBridgeOk) void this.pollLive();
+      })();
+      this.liveTimer = window.setInterval(() => {
+        // Re-subscribe keeps the MV3 background page/stream alive and
+        // reconnects it if the bridge dropped.
+        const rt2 = extRuntime();
+        if (rt2 && typeof rt2.sendMessage === "function") {
+          try { const p = rt2.sendMessage({ type: "a2be:live_subscribe" }); if (p && p.catch) p.catch(() => { /* ignore */ }); } catch { /* ignore */ }
+        }
+        void this.pollLive();
+      }, 2000);
+    } else {
+      if (this.liveTimer !== null) { clearInterval(this.liveTimer); this.liveTimer = null; }
+      this.liveBridgeOk = false;
+      this.liveQueue.length = 0;
+      this.setStatus("Live view OFF — agent control stopped.", "info");
+    }
+  }
+
+  private ensureLiveListener() {
+    if (this.liveListenerRegistered) return;
+    this.liveListenerRegistered = true;
+    const rt = extRuntime();
+    try {
+      if (rt?.onMessage?.addListener) {
+        rt.onMessage.addListener((msg: any) => {
+          if (msg && msg.type === "a2be:live_cmd" && msg.cmd) void this.handleLiveCommand(msg.cmd);
+        });
+      }
+    } catch { /* ignore */ }
+  }
+
+  private handleLiveCommand(cmd: any) {
+    if (!this.liveOn) return;
+    const id = String(cmd?.id || "");
+    if (!id || this.liveDoneCmds.has(id)) return;
+    this.liveDoneCmds.add(id);
+    this.liveQueue.push(cmd);
+    void this.drainLiveQueue();
+  }
+
+  private async drainLiveQueue() {
+    if (this.liveBusy) return;
+    this.liveBusy = true;
+    try {
+      while (this.liveOn && this.liveQueue.length) {
+        const cmd = this.liveQueue.shift();
+        const id = String(cmd?.id || "");
+        let payload: any;
+        try {
+          const result = await executeLiveCommand(cmd);
+          payload = { ok: true, action: cmd.action, ...result };
+        } catch (e) {
+          payload = { ok: false, action: cmd?.action, error: e instanceof Error ? e.message : String(e) };
+        }
+        // Fast ack to the bridge first (this is the <100ms path), then the
+        // full result (with image) into the OpenCode Live Control session.
+        try {
+          const { imageDataUrl, ...ack } = payload;
+          await fetch("http://127.0.0.1:4098/report", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id, ...ack, hasImage: !!imageDataUrl }),
+          });
+        } catch { /* ignore */ }
+        // Fire-and-forget: never block the next queued command on this post.
+        void (async () => {
+          try {
+            if (!this.liveSessionId) this.liveSessionId = await getControlSession();
+            await postLiveResult(this.liveSessionId, id, payload);
+          } catch { /* ignore: bridge ack already delivered */ }
+        })();
+      }
+    } finally {
+      this.liveBusy = false;
+    }
+  }
+
+  private async pollLive() {
+    if (!this.liveOn || this.livePolling || document.hidden) return;
+    // Push bridge is primary (<100ms); session polling is a sparse fallback.
+    if (this.liveBridgeOk && Date.now() < this.liveNextFallbackAt) return;
+    this.livePolling = true;
+    if (this.liveBridgeOk) this.liveNextFallbackAt = Date.now() + 10000;
+    try {
+      if (!this.liveSessionId) this.liveSessionId = await getControlSession();
+      const payload = await ocReq(`/api/session/${encodeURIComponent(this.liveSessionId)}/message?limit=10`, { timeout: 12000 });
+      const items = normalizeList(payload, ["messages", "items"]);
+      for (const m of items) {
+        const text = extractMessageText(m).trim();
+        if (!text.startsWith(LIVE_CMD_PREFIX)) continue;
+        let cmd: any = null;
+        try { cmd = JSON.parse(text.slice(LIVE_CMD_PREFIX.length)); } catch { continue; }
+        this.handleLiveCommand(cmd);
+        break; // one new command per poll keeps ordering obvious
+      }
+    } catch (e) {
+      this.setStatus("Live view error: " + (e instanceof Error ? e.message : String(e)), "err");
+    } finally {
+      this.livePolling = false;
+    }
   }
 
   positionPanel() {
