@@ -29,6 +29,17 @@
         Ports to probe <span class="hint">(optional, comma-separated — overrides auto-discovery ports)</span>
         <input id="oc_ports" type="text" inputmode="numeric" placeholder="4096, 49374">
       </label>
+      <label>
+        Live bridge token <span class="hint">(from ~/.local/state/a2be-live-bridge/token — only needed for the eye/live bridge)</span>
+        <input id="live_token" type="password" autocomplete="off">
+      </label>
+      <label>
+        Live-control blocked hosts <span class="hint">(comma-separated; eye stays off on these sites)</span>
+        <input id="live_blocked_hosts" type="text" placeholder="paypal.com, chase.com, login.example.com">
+      </label>
+      <label class="check">
+        <input id="redact" type="checkbox" checked> Redact emails, card numbers and secrets before sending page text to the agent
+      </label>
       <div class="row">
         <button id="save" type="submit">Save settings</button>
         <span id="status" role="status"></span>

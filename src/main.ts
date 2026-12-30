@@ -11,7 +11,11 @@ import { renderSnapshot } from "./snapshot";
 // Injected by esbuild (`define`) from package.json — see build.mjs.
 declare const __IS_EXTENSION__: boolean;
 declare const __EXT_VERSION__: string;
+declare const __LIVE_CONTROL__: boolean;
 const IS_EXTENSION = __IS_EXTENSION__;
+// Store flavor (AMO) builds compile this false: no eye button, no live
+// polling/subscription. Local builds (extension + userscript) set it true.
+const LIVE_CONTROL_ENABLED = __LIVE_CONTROL__;
 const VERSION = __EXT_VERSION__;
 const HOST_ID = "ocb-assist-host";
 
@@ -104,7 +108,7 @@ function storeSet(key: string, value: any): void {
   }
 }
 
-const STORE_KEYS = ["api_base", "target_mode", "fab_rel", "fab_pos", "oc_user", "oc_password", "oc_ports"];
+const STORE_KEYS = ["api_base", "target_mode", "fab_rel", "fab_pos", "oc_user", "oc_password", "oc_ports", "live_token", "live_blocked_hosts", "redact"];
 
 async function hydrateExtensionStorage(): Promise<void> {
   if (!IS_EXTENSION) return;
@@ -477,6 +481,16 @@ function pickReply(items: any[], sinceTime: number): string {
   return best;
 }
 
+/** Mask obvious secrets in text headed to the agent (emails, card numbers,
+ *  long credential-looking tokens). On unless the user disables it. */
+function redactText(s: string): string {
+  if (storeGet("redact", true) === false) return s;
+  return s
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[email redacted]")
+    .replace(/\b(?:\d[ -]?){13,19}\b/g, (m) => { const d = m.replace(/\D/g, ""); return d.length >= 13 && d.length <= 19 ? "[number redacted]" : m; })
+    .replace(/\b(sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{16,}|xox[bpas]-[A-Za-z0-9-]{10,}|AKIA[A-Z0-9]{16})\b/g, "[secret redacted]");
+}
+
 function buildPromptText(prompt: string, page: { url: string; title: string }, selection: Selection | null): string {
   const L: string[] = [];
   L.push("[On-screen assist request]");
@@ -489,7 +503,7 @@ function buildPromptText(prompt: string, page: { url: string; title: string }, s
     L.push("");
     L.push("Text visible inside the selected screen area (extracted from the page DOM):");
     L.push('"""');
-    L.push(selection.text);
+    L.push(redactText(selection.text));
     L.push('"""');
   }
   if (selection && selection.imageDataUrl) {
@@ -750,7 +764,7 @@ function liveScreenSummary(): any {
     url: location.href, title: document.title,
     challenge: detectChallenge(),
     viewport: { w: Math.round(vp.w), h: Math.round(vp.h), scrollX: Math.round(window.scrollX), scrollY: Math.round(window.scrollY) },
-    text, elements: describeInteractive(collectInteractive()),
+    text: redactText(text), elements: describeInteractive(collectInteractive()),
   };
 }
 
@@ -780,8 +794,71 @@ function setElementValue(el: Element, value: string): void {
   el.dispatchEvent(new Event("change", { bubbles: true }));
 }
 
+const LIVE_DEFAULT_BLOCKED_HOSTS = ["paypal.com", "chase.com", "wellsfargo.com", "bankofamerica.com", "accounts.google.com", "login.live.com", "appleid.apple.com", "auth.", "login."];
+
+function liveBlockedHost(): boolean {
+  const raw = String(storeGet("live_blocked_hosts", LIVE_DEFAULT_BLOCKED_HOSTS.join(",")) || "");
+  const list = raw.split(/[,\s]+/).map((s) => s.trim().toLowerCase()).filter(Boolean);
+  const host = location.hostname.toLowerCase();
+  return list.some((h) => host.includes(h));
+}
+
+function assertLiveAllowed(): void {
+  if (liveBlockedHost()) throw new Error("BLOCKED_HOST: live control is disabled on " + location.hostname + " (change the blocked-hosts setting in extension options to override)");
+}
+
+function assertNotPasswordField(el: Element, action: string): void {
+  if ((el as HTMLInputElement).type === "password") {
+    throw new Error("Blocked: refusing to " + action + " a password field");
+  }
+}
+
+function assertSensitiveConfirmed(el: Element, cmd: any): void {
+  if (cmd && cmd.confirmed === true) return;
+  const label = elementLabel(el);
+  const btn = el as HTMLButtonElement;
+  const sensitive = /^(send|submit|sign in|log in|pay|buy|purchase|place order|delete|remove|confirm|checkout)/i.test(label)
+    || /\b(send|submit|pay now|buy now|place order|delete account|confirm)\b/i.test(label)
+    // A bare <button> defaults to type=submit even outside forms; only a
+    // real form submit counts as sensitive on type alone.
+    || (btn.type === "submit" && !!btn.form);
+  if (sensitive) {
+    throw new Error("NEEDS_CONFIRMATION: '" + (label || el.tagName) + "' looks sensitive. Ask the user, then resend with confirmed:true.");
+  }
+}
+
+async function annotateScreenshot(dataUrl: string): Promise<string> {
+  try {
+    const img = new Image();
+    await new Promise<void>((resolve, reject) => { img.onload = () => resolve(); img.onerror = () => reject(new Error("img load")); img.src = dataUrl; });
+    if (!img.width) return dataUrl;
+    const vp = visibleRect();
+    const scale = img.width / Math.max(1, vp.w);
+    const canvas = document.createElement("canvas");
+    canvas.width = img.width; canvas.height = img.height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return dataUrl;
+    ctx.drawImage(img, 0, 0);
+    const rad = Math.max(8, Math.min(16, 11 * scale));
+    ctx.font = `700 ${Math.round(rad * 1.15)}px sans-serif`;
+    ctx.textAlign = "center"; ctx.textBaseline = "middle";
+    collectInteractive().forEach((el, i) => {
+      const r = el.getBoundingClientRect();
+      const x = (r.left - vp.l) * scale + rad;
+      const y = (r.top - vp.t) * scale + rad;
+      ctx.beginPath(); ctx.arc(x, y, rad, 0, Math.PI * 2);
+      ctx.fillStyle = "#3f7cf0"; ctx.fill();
+      ctx.lineWidth = Math.max(1.5, scale); ctx.strokeStyle = "#ffffff"; ctx.stroke();
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(String(i), x, y + 0.5);
+    });
+    return canvas.toDataURL("image/jpeg", 0.85);
+  } catch { return dataUrl; }
+}
+
 async function executeLiveCommand(cmd: any): Promise<any> {
   const action = String(cmd?.action || "");
+  assertLiveAllowed();
   // Human-verification pages pause automation (except observing the screen):
   // the user passes the challenge in the tab, then the agent retries.
   if (action !== "screen" && action !== "screenshot") {
@@ -796,10 +873,12 @@ async function executeLiveCommand(cmd: any): Promise<any> {
     case "screenshot": {
       const vp = visibleRect();
       const sel = await captureSelection({ x: vp.l, y: vp.t, w: vp.w, h: vp.h });
-      return { ...liveScreenSummary(), imageName: "live-screen.png", imageDescription: "Live screen of " + location.href, imageDataUrl: sel.imageDataUrl, imageError: sel.imageError };
+      const annotated = sel.imageDataUrl ? await annotateScreenshot(sel.imageDataUrl) : "";
+      return { ...liveScreenSummary(), imageName: "live-screen.png", imageDescription: "Live screen of " + location.href + " (numbered badges = element indexes from screen)", imageDataUrl: annotated || sel.imageDataUrl, imageError: sel.imageError };
     }
     case "click": {
       const el = resolveLiveRef(cmd.ref);
+      assertSensitiveConfirmed(el, cmd);
       if (cmd.fast) {
         el.scrollIntoView({ block: "center" });
         (el as HTMLElement).focus?.();
@@ -811,6 +890,7 @@ async function executeLiveCommand(cmd: any): Promise<any> {
     }
     case "fill": {
       const el = resolveLiveRef(cmd.ref);
+      assertNotPasswordField(el, "fill");
       if (cmd.fast || el.tagName === "SELECT") {
         setElementValue(el, String(cmd.value ?? ""));
         await sleep(30);
@@ -821,6 +901,7 @@ async function executeLiveCommand(cmd: any): Promise<any> {
     }
     case "type": {
       const el = cmd.ref ? resolveLiveRef(cmd.ref) : (document.activeElement || document.body);
+      assertNotPasswordField(el, "type into");
       if (cmd.fast) setElementValue(el, String(cmd.value ?? (el as HTMLInputElement).value ?? ""));
       else await humanType(el, String(cmd.text ?? cmd.value ?? ""), !!cmd.replace);
       return { typed: elementLabel(el), value: String((el as HTMLInputElement).value ?? (el as HTMLElement).textContent ?? "").slice(0, 120) };
@@ -828,6 +909,9 @@ async function executeLiveCommand(cmd: any): Promise<any> {
     case "press": {
       const key = String(cmd.key || "Enter");
       const target = cmd.ref ? resolveLiveRef(cmd.ref) : (document.activeElement || document.body);
+      if (key === "Enter" && (target as HTMLInputElement).type === "password" && cmd.confirmed !== true) {
+        throw new Error("NEEDS_CONFIRMATION: Enter on a password field may submit credentials. Resend with confirmed:true after user approval.");
+      }
       (target as HTMLElement).focus?.();
       const init = { key, code: key === "Enter" ? "Enter" : key, bubbles: true, cancelable: true };
       target.dispatchEvent(new KeyboardEvent("keydown", init));
@@ -1151,6 +1235,7 @@ button, textarea, input { font: inherit; }
   white-space: nowrap;
 }
 .btn:active { transform: scale(.97); }
+.chip { padding: 6px 11px; font-size: 12px; }
 @media (prefers-color-scheme: dark) {
   .btn { color: #f5f5f7; background: linear-gradient(180deg, rgba(255,255,255,.22), rgba(255,255,255,.08));
     border: 1px solid rgba(255,255,255,.2); box-shadow: 0 1px 3px rgba(0,0,0,.2), inset 0 1px 0 rgba(255,255,255,.25); }
@@ -1272,6 +1357,7 @@ class AssistantOverlay {
   private liveDoneCmds = new Set<string>();
   private liveBridgeOk = false;
   private liveNextFallbackAt = 0;
+  private liveLastActivity = 0;
   private liveListenerRegistered = false;
   previewEl!: HTMLImageElement;
   selEl!: HTMLSpanElement;
@@ -1367,7 +1453,7 @@ class AssistantOverlay {
       <div class="head">
         <div class="title"><span class="logo">${ICON_SPARK_SM}</span><span>OpenCode Assist</span></div>
         <div class="row">
-          <button class="iconbtn" data-act="live" aria-label="Toggle live agent view and control" aria-pressed="false" title="Live view: let the agent fetch and control this tab">${ICON_EYE}</button>
+          ${LIVE_CONTROL_ENABLED ? `<button class="iconbtn" data-act="live" aria-label="Toggle live agent view and control" aria-pressed="false" title="Live view: let the agent fetch and control this tab">${ICON_EYE}</button>` : ""}
           <button class="iconbtn" data-act="close" aria-label="Close">${ICON_X}</button>
         </div>
       </div>
@@ -1380,6 +1466,12 @@ class AssistantOverlay {
         </div>
         <textarea class="prompt" data-ref="prompt" rows="3" enterkeyhint="send" placeholder="Ask or command… (e.g. 'Explain this', 'Summarize', 'What is wrong here?')"></textarea>
         <input class="prompt pw" data-ref="pw" type="password" autocomplete="off" aria-label="Local OpenCode server password" placeholder="Local server password (only if your OpenCode server requires one — stored on this device only)">
+        <div class="row wrap" aria-label="Quick actions">
+          <button class="btn chip" data-act="chip" data-chip="Summarize the selected area.">Summarize</button>
+          <button class="btn chip" data-act="chip" data-chip="Explain what is in the selected area in simple terms.">Explain</button>
+          <button class="btn chip" data-act="chip" data-chip="Extract all links and key details from the selected area as a list.">Extract links</button>
+          <button class="btn chip" data-act="chip" data-chip="Translate the selected area text to English.">Translate</button>
+        </div>
         <div class="row wrap">
           <div class="seg" role="radiogroup" aria-label="Where to send">
             <label class="seg-item"><input type="radio" name="ocb-target" value="both"><span>Both</span></label>
@@ -1434,6 +1526,7 @@ class AssistantOverlay {
     if (act === "close") this.toggle(false);
     else if (act === "draw") this.startDraw();
     else if (act === "live") this.toggleLive();
+    else if (act === "chip") { this.promptEl.value = btn.getAttribute("data-chip") || ""; this.promptEl.focus(); }
     else if (act === "send") void this.submit();
   }
 
@@ -1445,7 +1538,15 @@ class AssistantOverlay {
   }
 
   toggleLive(force?: boolean) {
-    this.liveOn = typeof force === "boolean" ? force : !this.liveOn;
+    if (!LIVE_CONTROL_ENABLED || !this.liveBtn) return;
+    const want = typeof force === "boolean" ? force : !this.liveOn;
+    if (want && liveBlockedHost()) {
+      this.liveOn = false;
+      this.setStatus("Live view blocked on " + location.hostname + " (sensitive host). Change blocked-hosts in extension options to override.", "err");
+      return;
+    }
+    this.liveOn = want;
+    if (this.liveOn) this.liveLastActivity = Date.now();
     this.liveBtn.classList.toggle("on", this.liveOn);
     this.liveBtn.setAttribute("aria-pressed", this.liveOn ? "true" : "false");
     if (this.liveOn) {
@@ -1454,7 +1555,7 @@ class AssistantOverlay {
       // stream. Session polling remains only as a slow fallback.
       const rt = extRuntime();
       if (rt && typeof rt.sendMessage === "function") {
-        try { const p = rt.sendMessage({ type: "a2be:live_subscribe" }); if (p && p.catch) p.catch(() => { /* ignore */ }); } catch { /* ignore */ }
+        try { const p = rt.sendMessage({ type: "a2be:live_subscribe", token: String(storeGet("live_token", "") || "") }); if (p && p.catch) p.catch(() => { /* ignore */ }); } catch { /* ignore */ }
       }
       void (async () => {
         this.liveBridgeOk = await pingLiveBridge();
@@ -1462,11 +1563,16 @@ class AssistantOverlay {
         if (!this.liveBridgeOk) void this.pollLive();
       })();
       this.liveTimer = window.setInterval(() => {
+        if (Date.now() - this.liveLastActivity > 300000) {
+          this.toggleLive(false);
+          this.setStatus("Live view auto-off (idle 5 min). Toggle the eye to resume.", "info");
+          return;
+        }
         // Re-subscribe keeps the MV3 background page/stream alive and
         // reconnects it if the bridge dropped.
         const rt2 = extRuntime();
         if (rt2 && typeof rt2.sendMessage === "function") {
-          try { const p = rt2.sendMessage({ type: "a2be:live_subscribe" }); if (p && p.catch) p.catch(() => { /* ignore */ }); } catch { /* ignore */ }
+          try { const p = rt2.sendMessage({ type: "a2be:live_subscribe", token: String(storeGet("live_token", "") || "") }); if (p && p.catch) p.catch(() => { /* ignore */ }); } catch { /* ignore */ }
         }
         void this.pollLive();
       }, 2000);
@@ -1479,7 +1585,7 @@ class AssistantOverlay {
   }
 
   private ensureLiveListener() {
-    if (this.liveListenerRegistered) return;
+    if (!LIVE_CONTROL_ENABLED || this.liveListenerRegistered) return;
     this.liveListenerRegistered = true;
     const rt = extRuntime();
     try {
@@ -1496,6 +1602,7 @@ class AssistantOverlay {
     const id = String(cmd?.id || "");
     if (!id || this.liveDoneCmds.has(id)) return;
     this.liveDoneCmds.add(id);
+    this.liveLastActivity = Date.now();
     this.liveQueue.push(cmd);
     void this.drainLiveQueue();
   }
@@ -1516,6 +1623,8 @@ class AssistantOverlay {
         }
         if (typeof payload.error === "string" && payload.error.startsWith("PAUSED_FOR_HUMAN_VERIFICATION")) {
           this.setStatus("Paused: human verification on this page — complete it in the tab, then retry.", "err");
+        } else if (typeof payload.error === "string" && payload.error.startsWith("NEEDS_CONFIRMATION")) {
+          this.setStatus("Confirmation needed: " + payload.error, "err");
         }
         // Fast ack to the bridge first (this is the <100ms path), then the
         // full result (with image) into the OpenCode Live Control session.

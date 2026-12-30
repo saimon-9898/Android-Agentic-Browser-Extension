@@ -129,11 +129,12 @@ read it: **rotate that password** on any device where it was used, and do
 not reuse it. The old value remains in git history and must be treated
 as compromised.
 
-## Live control (1.2.0) — local builds only, do not submit
+## Build flavors: store vs local (live control)
 
-Version 1.2.0 adds an eye-toggle "live view" that lets the user's local agent fetch
-and act on the open tab (screen/screenshot/elements, click/fill/press/scroll/navigate)
-through a loopback Rust bridge (`tools/live-bridge/server.rs`, port 4098), with the
-OpenCode session as fallback. This is intentional for sideloaded/local use, but it is
-**not** part of the AMO submission: submit the 1.1.1 build (or a later build with live
-control removed) to match the reviewer notes above.
+`pnpm run build` produces both: the **local** flavor (`dist/firefox/`, eye/live-view
+enabled, Rust bridge on port 4098) and the **store** flavor (`dist/firefox-store/`,
+`*-firefox-store.zip`) where live control is disabled — no eye button is rendered and
+the background page has no bridge stream (the guarded live code path is inert). **Submit the store zip to AMO**; the local flavor is
+for sideloaded use on your own machine. Live control additionally requires a bridge
+token (options page), pauses for sensitive actions until confirmed, never fills
+password fields, stays off on blocked hosts, and auto-disables after 5 idle minutes.

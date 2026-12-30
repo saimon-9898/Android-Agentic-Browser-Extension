@@ -1,7 +1,7 @@
 "use strict";
 /* A2BE options page: persists the same keys the content script reads via
    storage.local (oc_user, oc_password, api_base, oc_ports). No network use. */
-const KEYS = ["oc_user", "oc_password", "api_base", "oc_ports"];
+const KEYS = ["oc_user", "oc_password", "api_base", "oc_ports", "live_token", "live_blocked_hosts"];
 const api = (typeof browser !== "undefined" && browser.storage)
   ? browser.storage.local
   : (typeof chrome !== "undefined" && chrome.storage ? chrome.storage.local : null);
@@ -9,6 +9,7 @@ const api = (typeof browser !== "undefined" && browser.storage)
 const form = document.getElementById("form");
 const statusEl = document.getElementById("status");
 const fields = {};
+const redactEl = document.getElementById("redact");
 for (const k of KEYS) fields[k] = document.getElementById(k);
 
 function setStatus(msg, kind) {
@@ -31,6 +32,7 @@ async function load() {
   for (const k of KEYS) {
     if (got && typeof got[k] === "string") fields[k].value = got[k];
   }
+  if (got && typeof got.redact === "boolean") redactEl.checked = got.redact;
 }
 
 form.addEventListener("submit", async (e) => {
@@ -52,6 +54,9 @@ form.addEventListener("submit", async (e) => {
     oc_password: fields.oc_password.value || "",
     api_base: base,
     oc_ports: ports.join(","),
+    live_token: fields.live_token.value.trim(),
+    live_blocked_hosts: fields.live_blocked_hosts.value.trim(),
+    redact: redactEl.checked,
   });
   setStatus("Saved. Open any page and try the floating button.", "ok");
 });

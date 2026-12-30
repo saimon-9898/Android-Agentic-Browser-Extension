@@ -21,6 +21,49 @@ struct State {
     subscribers: Vec<(u64, Sender<String>)>,
     next_sub_id: u64,
     reports: Vec<String>,
+    token: String,
+    no_auth: bool,
+}
+
+fn load_token() -> (String, bool) {
+    if std::env::var_os("A2BE_BRIDGE_NO_AUTH").is_some() { return (String::new(), true); }
+    if let Ok(t) = std::env::var("A2BE_BRIDGE_TOKEN") {
+        let t = t.trim().to_string();
+        if !t.is_empty() { return (t, false); }
+    }
+    // Persist a generated token next to the user's state dir so the agent
+    // (and the extension options page) can read the same value.
+    let path = std::env::var("A2BE_BRIDGE_TOKEN_FILE").unwrap_or_else(|_| {
+        let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+        format!("{}/.local/state/a2be-live-bridge/token", home)
+    });
+    if let Ok(existing) = std::fs::read_to_string(&path) {
+        let t = existing.trim().to_string();
+        if !t.is_empty() { return (t, false); }
+    }
+    let seed = format!("{}-{}-{}", now_ms(), std::process::id(), path.len());
+    let mut h: u64 = 0xcbf29ce4_84222325;
+    for b in seed.bytes() { h ^= b as u64; h = h.wrapping_mul(0x100000001b3); }
+    let mut tok = String::new();
+    let mut x = h;
+    while tok.len() < 48 {
+        x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+        tok.push_str(&format!("{:016x}", x));
+    }
+    tok.truncate(48);
+    if let Some(parent) = std::path::Path::new(&path).parent() { let _ = std::fs::create_dir_all(parent); }
+    let _ = std::fs::write(&path, &tok);
+    #[cfg(unix)] { use std::os::unix::fs::PermissionsExt; let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)); }
+    eprintln!("a2be live bridge token written to {}", path);
+    (tok, false)
+}
+
+fn authorized(headers: &std::collections::HashMap<String, String>, state: &State) -> bool {
+    if state.no_auth { return true; }
+    match headers.get("authorization") {
+        Some(v) => v.trim() == format!("Bearer {}", state.token),
+        None => false,
+    }
 }
 
 fn now_ms() -> u128 {
@@ -37,7 +80,7 @@ fn respond(stream: &mut TcpStream, code: u16, ctype: &str, body: &str) {
     let _ = stream.flush();
 }
 
-fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
+fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>, std::collections::HashMap<String, String>)> {
     let mut buf: Vec<u8> = Vec::with_capacity(8192);
     let mut chunk = [0u8; 4096];
     let header_end = loop {
@@ -73,7 +116,7 @@ fn read_request(stream: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
         }
     }
     body.truncate(len);
-    Some((method, path, body))
+    Some((method, path, body, headers))
 }
 
 fn handle_events(mut stream: TcpStream, state: Arc<Mutex<State>>) {
@@ -105,16 +148,19 @@ fn handle_events(mut stream: TcpStream, state: Arc<Mutex<State>>) {
 
 fn handle(mut stream: TcpStream, state: Arc<Mutex<State>>) {
     let _ = stream.set_nodelay(true);
-    let Some((method, path, body)) = read_request(&mut stream) else { return };
+    let Some((method, path, body, headers)) = read_request(&mut stream) else { return };
     let route = path.split('?').next().unwrap_or("/").to_string();
+    let (token, no_auth) = { let s = state.lock().unwrap(); (s.token.clone(), s.no_auth) };
+    let probe = State { subscribers: Vec::new(), next_sub_id: 0, reports: Vec::new(), token: token.clone(), no_auth };
+    let authed = authorized(&headers, &probe);
     match (method.as_str(), route.as_str()) {
         ("OPTIONS", _) => respond(&mut stream, 204, "application/json", ""),
-        ("GET", "/events") => handle_events(stream, state),
+        ("GET", "/events") => { if authed { handle_events(stream, state) } else { respond(&mut stream, 401, "application/json", "{\"ok\":false,\"error\":\"unauthorized\"}"); } }
         ("GET", "/ping") => {
             let n = state.lock().unwrap().subscribers.len();
             respond(&mut stream, 200, "application/json", &format!("{{\"ok\":true,\"subscribers\":{}}}", n));
         }
-        ("GET", "/reports") => {
+        ("GET", "/reports") => { if !authed { respond(&mut stream, 401, "application/json", "{\"ok\":false,\"error\":\"unauthorized\"}"); return; }
             let reps = state.lock().unwrap().reports.clone();
             let mut inner = String::new();
             for (i, r) in reps.iter().enumerate() {
@@ -125,7 +171,7 @@ fn handle(mut stream: TcpStream, state: Arc<Mutex<State>>) {
             }
             respond(&mut stream, 200, "application/json", &format!("{{\"reports\":[{}]}}", inner));
         }
-        ("POST", "/cmd") => {
+        ("POST", "/cmd") => { if !authed { respond(&mut stream, 401, "application/json", "{\"ok\":false,\"error\":\"unauthorized\"}"); return; }
             let payload = String::from_utf8_lossy(&body).to_string();
             let targets: Vec<(u64, Sender<String>)> = state.lock().unwrap().subscribers.clone();
             let mut sent_ids: Vec<u64> = Vec::new();
@@ -138,7 +184,7 @@ fn handle(mut stream: TcpStream, state: Arc<Mutex<State>>) {
             respond(&mut stream, 200, "application/json",
                 &format!("{{\"ok\":true,\"subscribers\":{},\"sent\":{},\"at\":{}}}", targets.len(), sent, now_ms()));
         }
-        ("POST", "/report") => {
+        ("POST", "/report") => { if !authed { respond(&mut stream, 401, "application/json", "{\"ok\":false,\"error\":\"unauthorized\"}"); return; }
             let raw = String::from_utf8_lossy(&body).to_string();
             state.lock().unwrap().reports.push(raw);
             respond(&mut stream, 200, "application/json", "{\"ok\":true}");
@@ -149,7 +195,8 @@ fn handle(mut stream: TcpStream, state: Arc<Mutex<State>>) {
 }
 
 fn main() {
-    let state = Arc::new(Mutex::new(State { subscribers: Vec::new(), next_sub_id: 0, reports: Vec::new() }));
+    let (token, no_auth) = load_token();
+    let state = Arc::new(Mutex::new(State { subscribers: Vec::new(), next_sub_id: 0, reports: Vec::new(), token, no_auth }));
     let listener = TcpListener::bind(("127.0.0.1", 4098)).expect("bind 127.0.0.1:4098 failed");
     eprintln!("a2be live bridge (rust) on http://127.0.0.1:4098 (POST /cmd, GET /events, POST /report)");
     for conn in listener.incoming() {

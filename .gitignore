@@ -11,3 +11,4 @@ pnpm-debug.log*
 *.xpi
 .web-ext-artifacts/
 tools/live-bridge/a2be-live-bridge
+/dist/firefox-store/

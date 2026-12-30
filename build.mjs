@@ -9,20 +9,23 @@ const VERSION = pkg.version;
 const EXT_DIR = path.join(root, "extension");
 const DIST = path.join(root, "dist");
 const FIREFOX_DIR = path.join(DIST, "firefox");
+const FIREFOX_STORE_DIR = path.join(DIST, "firefox-store");
 const only = process.argv.includes("--userscript-only") ? "userscript"
-  : process.argv.includes("--extension-only") ? "extension" : "all";
+  : process.argv.includes("--extension-only") ? "extension"
+  : process.argv.includes("--store-only") ? "store" : "all";
 
 const meta = fs.readFileSync(path.join(root, "src/meta.txt"), "utf8").trimEnd();
 if (!new RegExp(`^// @version\\s+${VERSION.replace(/\./g, "\\.")}\\s*$`, "m").test(meta)) {
   throw new Error(`src/meta.txt @version does not match package.json version (${VERSION}); bump both together`);
 }
 
-const defines = (isExtension) => ({
+const defines = (isExtension, live = true) => ({
   __IS_EXTENSION__: isExtension ? "true" : "false",
   __EXT_VERSION__: JSON.stringify(VERSION),
+  __LIVE_CONTROL__: live ? "true" : "false",
 });
 
-async function bundle(isExtension, minify) {
+async function bundle(isExtension, minify, live = true) {
   const result = await build({
     entryPoints: [path.join(root, "src/main.ts")],
     bundle: true,
@@ -33,7 +36,7 @@ async function bundle(isExtension, minify) {
     legalComments: "none",
     charset: "utf8",
     logLevel: "info",
-    define: defines(isExtension),
+    define: defines(isExtension, live),
   });
   return result.outputFiles[0].text;
 }
@@ -139,8 +142,7 @@ if (only === "all" || only === "userscript") {
   console.log("built", outFile, code.length, "bytes");
 }
 
-if (only === "all" || only === "extension") {
-  // Validate the manifest before bundling (fail fast on AMO-breaking typos).
+async function buildExtension(outDir, live, zipSuffix) {
   const manifest = JSON.parse(fs.readFileSync(path.join(EXT_DIR, "manifest.json"), "utf8"));
   if (manifest.manifest_version !== 3) throw new Error("extension/manifest.json: manifest_version must be 3");
   if (manifest.version !== VERSION) throw new Error(`extension/manifest.json version (${manifest.version}) != package.json version (${VERSION})`);
@@ -149,15 +151,32 @@ if (only === "all" || only === "extension") {
 
   // Extension bundle is intentionally NOT minified: AMO reviewers read this
   // file, and it is small (~100 KB unminified).
-  const js = await bundle(true, false);
-  fs.rmSync(FIREFOX_DIR, { recursive: true, force: true });
-  copyTree(EXT_DIR, FIREFOX_DIR);
-  fs.writeFileSync(path.join(FIREFOX_DIR, "content.js"), js + "\n");
+  const js = await bundle(true, false, live);
+  fs.rmSync(outDir, { recursive: true, force: true });
+  copyTree(EXT_DIR, outDir);
+  if (!live) {
+    // Store flavor: SSE-less background, no *-store.js helper left behind.
+    fs.copyFileSync(path.join(EXT_DIR, "background-store.js"), path.join(outDir, "background.js"));
+    fs.rmSync(path.join(outDir, "background-store.js"));
+  } else {
+    fs.rmSync(path.join(outDir, "background-store.js"));
+  }
+  fs.writeFileSync(path.join(outDir, "content.js"), js + "\n");
 
-  const names = listFiles(FIREFOX_DIR);
-  const zipBuf = zipStore(names.map((n) => ({ name: n, data: fs.readFileSync(path.join(FIREFOX_DIR, n)) })));
-  const zipFile = path.join(DIST, `android-agentic-browser-extension-${VERSION}-firefox.zip`);
+  const names = listFiles(outDir);
+  const zipBuf = zipStore(names.map((n) => ({ name: n, data: fs.readFileSync(path.join(outDir, n)) })));
+  const zipFile = path.join(DIST, `android-agentic-browser-extension-${VERSION}-firefox${zipSuffix}.zip`);
   fs.writeFileSync(zipFile, zipBuf);
-  console.log("built", FIREFOX_DIR, `(${names.length} files)`);
+  console.log("built", outDir, `(${names.length} files)`);
   console.log("built", zipFile, zipBuf.length, "bytes");
+}
+
+if (only === "all" || only === "extension") {
+  await buildExtension(FIREFOX_DIR, true, "");
+}
+
+if (only === "all" || only === "store") {
+  // Store flavor: live control compiled out (no eye, no bridge stream) —
+  // this is the AMO submission build. Local flavor above keeps the eye.
+  await buildExtension(FIREFOX_STORE_DIR, false, "-store");
 }

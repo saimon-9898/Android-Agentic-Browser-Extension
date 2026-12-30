@@ -15,6 +15,7 @@ const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost"]);
 // broadcast to content scripts; each tab only acts while its eye is on.
 const LIVE_BRIDGE_EVENTS = "http://127.0.0.1:4098/events";
 let liveStreamAbort = null;
+let liveBridgeToken = "";
 // Tabs that asked to receive live commands (eye on). Tracked per-tab because
 // runtime.sendMessage does not reach content scripts in Chromium; Firefox
 // gets both paths (deduped by command id in the content script).
@@ -27,7 +28,10 @@ async function runLiveStream() {
   const ctrl = new AbortController();
   liveStreamAbort = ctrl;
   try {
-    const res = await fetch(LIVE_BRIDGE_EVENTS, { signal: ctrl.signal, headers: { Accept: "text/event-stream" } });
+    const headers = { Accept: "text/event-stream" };
+    const tok = liveBridgeToken;
+    if (tok) headers.Authorization = "Bearer " + tok;
+    const res = await fetch(LIVE_BRIDGE_EVENTS, { signal: ctrl.signal, headers });
     if (!res.ok || !res.body) throw new Error("live bridge status " + res.status);
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
@@ -60,6 +64,10 @@ async function runLiveStream() {
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg && msg.type === "a2be:live_subscribe") {
+    if (typeof msg.token === "string" && msg.token && msg.token !== liveBridgeToken) {
+      liveBridgeToken = msg.token;
+      if (liveStreamAbort) { try { liveStreamAbort.abort(); } catch { /* ignore */ } liveStreamAbort = null; }
+    }
     if (sender && sender.tab && typeof sender.tab.id === "number") liveTabIds.add(sender.tab.id);
     if (!liveStreamAbort) runLiveStream();
     sendResponse({ ok: true, subscribed: true });
