@@ -609,7 +609,7 @@ interface LiveElementInfo {
   rect: { x: number; y: number; w: number; h: number };
 }
 
-const LIVE_SELECTOR = 'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="textbox"],[contenteditable="true"]';
+const LIVE_SELECTOR = 'a[href],button,input,textarea,select,[role="button"],[role="link"],[role="textbox"],[role="radio"],[contenteditable="true"],[tabindex]:not([tabindex="-1"])';
 
 function elementLabel(el: Element): string {
   const aria = el.getAttribute("aria-label") || "";
@@ -639,7 +639,7 @@ function collectInteractive(): Element[] {
       visible = r.width > 0 && r.height > 0 && (typeof cv !== "function" || cv.call(el, { checkOpacity: false, checkVisibilityCSS: true }));
     } catch { visible = false; }
     if (visible) out.push(el);
-    if (out.length >= 120) break;
+    if (out.length >= 250) break;
   }
   return out;
 }
@@ -763,7 +763,7 @@ function liveScreenSummary(): any {
   const vp = visibleRect();
   // Bounded viewport extraction (node/char budgets inside) instead of a
   // full-page innerText reflow on huge pages.
-  const text = extractTextInRect({ x: vp.l, y: vp.t, w: vp.w, h: vp.h }).slice(0, 8000);
+  const text = extractTextInRect({ x: vp.l, y: vp.t, w: vp.w, h: vp.h }).slice(0, 3500);
   return {
     url: location.href, title: document.title,
     challenge: detectChallenge(),
@@ -944,6 +944,15 @@ async function executeLiveCommand(cmd: any): Promise<any> {
 }
 
 async function pingLiveBridge(): Promise<boolean> {
+  // Via background first: direct content fetches can be CSP-blocked by the
+  // visited page (e.g. facebook.com); the extension page is not.
+  const rt = extRuntime();
+  if (rt && typeof rt.sendMessage === "function") {
+    try {
+      const resp = await rt.sendMessage({ type: "a2be:live_ping", token: String(storeGet("live_token", "") || "") });
+      if (resp && typeof resp.ok === "boolean") return resp.ok;
+    } catch { /* fall through to direct fetch */ }
+  }
   try {
     const ac = new AbortController();
     const t = setTimeout(() => ac.abort(), 600);
@@ -1630,22 +1639,35 @@ class AssistantOverlay {
         } else if (typeof payload.error === "string" && payload.error.startsWith("NEEDS_CONFIRMATION")) {
           this.setStatus("Confirmation needed: " + payload.error, "err");
         }
-        // Fast ack to the bridge first (this is the <100ms path), then the
-        // full result (with image) into the OpenCode Live Control session.
+        // Fast ack to the bridge first (this is the <100ms path), routed via
+        // the background page so page CSP cannot block it. On ack success we
+        // skip the session post entirely (posting there would trigger a new
+        // agent run in the control session and clog the queue behind it).
+        let acked = false;
         try {
-          const { imageDataUrl, ...ack } = payload;
-          await fetch("http://127.0.0.1:4098/report", {
-            method: "POST", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ id, ...ack, hasImage: !!imageDataUrl }),
-          });
+          const rt = extRuntime();
+          const liveTok = String(storeGet("live_token", "") || "");
+          if (rt && typeof rt.sendMessage === "function") {
+            const resp = await rt.sendMessage({ type: "a2be:live_report", token: liveTok, payload: { id, ...payload } });
+            acked = !!(resp && resp.ok);
+          }
+          if (!acked) {
+            const r = await fetch("http://127.0.0.1:4098/report", {
+              method: "POST", headers: { "Content-Type": "application/json", ...(liveTok ? { Authorization: "Bearer " + liveTok } : {}) },
+              body: JSON.stringify({ id, ...payload }),
+            });
+            acked = r.ok;
+          }
         } catch { /* ignore */ }
-        // Fire-and-forget: never block the next queued command on this post.
-        void (async () => {
-          try {
-            if (!this.liveSessionId) this.liveSessionId = await getControlSession();
-            await postLiveResult(this.liveSessionId, id, payload);
-          } catch { /* ignore: bridge ack already delivered */ }
-        })();
+        if (!acked) {
+          // Fallback only: full result into the OpenCode Live Control session.
+          void (async () => {
+            try {
+              if (!this.liveSessionId) this.liveSessionId = await getControlSession();
+              await postLiveResult(this.liveSessionId, id, payload);
+            } catch { /* ignore */ }
+          })();
+        }
       }
     } finally {
       this.liveBusy = false;

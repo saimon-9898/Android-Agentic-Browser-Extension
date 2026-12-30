@@ -63,6 +63,23 @@ async function runLiveStream() {
 }
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+  if (msg && (msg.type === "a2be:live_report" || msg.type === "a2be:live_ping")) {
+    (async () => {
+      try {
+        const tok = (typeof msg.token === "string" && msg.token) || liveBridgeToken || "";
+        const headers = { "Content-Type": "application/json" };
+        if (tok) headers.Authorization = "Bearer " + tok;
+        if (msg.type === "a2be:live_ping") {
+          const r = await fetch("http://127.0.0.1:4098/ping", { headers });
+          sendResponse({ ok: r.ok });
+        } else {
+          const r = await fetch("http://127.0.0.1:4098/report", { method: "POST", headers, body: JSON.stringify(msg.payload || {}) });
+          sendResponse({ ok: r.ok, status: r.status });
+        }
+      } catch (e) { sendResponse({ ok: false, error: String((e && e.message) || e) }); }
+    })();
+    return true;
+  }
   if (msg && msg.type === "a2be:live_subscribe") {
     if (typeof msg.token === "string" && msg.token && msg.token !== liveBridgeToken) {
       liveBridgeToken = msg.token;
