@@ -294,7 +294,7 @@ let ocBaseCached: string = String(storeGet("api_base", "") || "");
 async function ocProbe(base: string, timeout = 800): Promise<boolean> {
   try {
     const r = await xhr({ url: base + "/api/info", headers: authHeaders(), timeout });
-    return r.status === 200 || r.status === 401;
+    return r.status === 200 || r.status === 401 || r.status === 403;
   } catch {
     return false;
   }
@@ -319,7 +319,11 @@ async function ocDiscover(force = false): Promise<string> {
   const explicit = normalizeBase(String(storeGet("api_base", "") || ""));
   if (explicit) {
     if (!force && ocBase === explicit) return explicit;
-    if (await ocProbe(explicit)) { ocBase = explicit; return explicit; }
+    // Retry: a cold MV3 background page can exceed a single short probe.
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (await ocProbe(explicit, 1500)) { ocBase = explicit; return explicit; }
+      if (attempt < 2) await sleep(400);
+    }
     throw new Error("Can't reach the configured OpenCode server at " + explicit + ". Check Settings — is OpenCode running there?");
   }
   if (!force && ocBase) return ocBase;
